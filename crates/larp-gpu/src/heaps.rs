@@ -1420,7 +1420,7 @@ mod tests {
 
     #[test]
     fn other_pools_and_sizes_are_unchanged() {
-        for size in [1 << 20, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
+        for size in [512 << 10, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
             assert_eq!(slab_kind(size, false, true), Some(Kind::Card));
         }
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Copies, FIXED_TILE_HEAP), Kind::Card);
@@ -1647,7 +1647,7 @@ pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
 /// Committed individually so a lone 256 B lease cannot pin a sibling half of a
 /// 4 MiB [`Kind::CardTilesFixed`] heap alongside 64 KiB block tiles and
 /// positions pool chunks.
-pub(crate) const TIGHT_RT_SLAB: u64 = 2 << 20;
+pub(crate) const TIGHT_RT_SLAB: u64 = 1 << 20;
 
 fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
     if !enabled {
