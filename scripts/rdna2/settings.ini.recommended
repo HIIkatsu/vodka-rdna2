@@ -1,0 +1,22 @@
+[picture]
+frame_generation = 2x
+frame_rate = 40
+frame_generator = xess
+upscaler_sharpener = rcas
+upscaler_sharpening = 0.4
+neural_rendering = off
+rain_fix = off
+taa = 1
+draw_scale = 50%
+crowd_density = 40%
+traffic_density = 40%
+first_person = off
+texture_detail = 1 level down
+reflex = off
+texture_sharpness = soft
+perf_overlay = simple
+upscaler_mode = quality
+upscaler = fsr
+
+[untested]
+rt_local_shadows = low

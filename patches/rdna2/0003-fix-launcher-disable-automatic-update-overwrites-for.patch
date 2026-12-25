@@ -1,0 +1,43 @@
+From e257b6c1d45a610350e909ac9901e68acbb6940f Mon Sep 17 00:00:00 2001
+From: local-dev <local-dev@localhost>
+Date: Sat, 26 Dec 2026 02:11:46 +0300
+Subject: [PATCH 3/3] fix(launcher): disable automatic update overwrites for
+ custom RDNA 2 build
+
+---
+ launcher/src-tauri/src/platform/mod.rs | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/launcher/src-tauri/src/platform/mod.rs b/launcher/src-tauri/src/platform/mod.rs
+index 8250bae..723fcb2 100644
+--- a/launcher/src-tauri/src/platform/mod.rs
++++ b/launcher/src-tauri/src/platform/mod.rs
+@@ -22,12 +22,14 @@ use tauri::{State, async_runtime};
+ 
+ /// The Linux shell owns the guest lifecycle, paths and preparation output.
+ pub(crate) const WRAPPED: bool = cfg!(target_os = "linux");
+-pub(crate) const UPDATES: bool = cfg!(windows);
++pub(crate) const UPDATES: bool = false;
+ pub(crate) fn authorize_update() -> Reply<()> {
+     if UPDATES {
+         Ok(())
+-    } else {
++    } else if WRAPPED {
+         Err("Use the manual Linux release archive".into())
++    } else {
++        Err("Automatic updates are disabled for this custom build".into())
+     }
+ }
+ pub(crate) fn runtime_allowed(id: &str) -> bool {
+@@ -61,7 +63,7 @@ pub(crate) struct Capabilities {
+ pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
+     let root = c.paths.larp_exe.parent().map(Path::to_owned);
+     let facts = Capabilities {
+-        update_mode: "automatic",
++        update_mode: "manual",
+         archive: "vodka-win64.zip",
+         profile: true,
+         agility: true,
+-- 
+2.54.0.windows.1
+

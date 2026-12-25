@@ -1,0 +1,226 @@
+From 154306e9e041f4ee780909d7026e568a0342c792 Mon Sep 17 00:00:00 2001
+From: local-dev <local-dev@localhost>
+Date: Sat, 26 Dec 2026 00:22:37 +0300
+Subject: [PATCH 2/3] fix(rt): release early-continue writer claims, shrink
+ tight slabs to 1 MiB, add writer diagnostics
+
+---
+ crates/larp-gpu/src/cardmem.rs |  4 +++
+ crates/larp-gpu/src/heaps.rs   |  4 +--
+ crates/larp-gpu/src/rt.rs      | 53 ++++++++++++++++++++++++++++++----
+ 3 files changed, 53 insertions(+), 8 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 7cbde63..8eb187f 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -758,6 +758,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
+         compact_unread = rt.compact_unread,
+         unread_pending = rt.unread_pending,
+         unread_writers = rt.unread_writers,
++        uw_same_list = rt.uw_same_list,
++        uw_cross_list = rt.uw_cross_list,
++        uw_max_writers = rt.uw_max_writers,
++        slots_pruned = rt.slots_pruned,
+         unread_no_slot = rt.unread_no_slot,
+         unread_zero_or_bad = rt.unread_zero_or_bad,
+         title_compacted = rt.title_compacted,
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 287c9f0..34698d6 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -1420,7 +1420,7 @@ mod tests {
+ 
+     #[test]
+     fn other_pools_and_sizes_are_unchanged() {
+-        for size in [1 << 20, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
++        for size in [512 << 10, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
+             assert_eq!(slab_kind(size, false, true), Some(Kind::Card));
+         }
+         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Copies, FIXED_TILE_HEAP), Kind::Card);
+@@ -1647,7 +1647,7 @@ pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
+ /// Committed individually so a lone 256 B lease cannot pin a sibling half of a
+ /// 4 MiB [`Kind::CardTilesFixed`] heap alongside 64 KiB block tiles and
+ /// positions pool chunks.
+-pub(crate) const TIGHT_RT_SLAB: u64 = 2 << 20;
++pub(crate) const TIGHT_RT_SLAB: u64 = 1 << 20;
+ 
+ fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
+     if !enabled {
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index c962f4a..9e2023c 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2612,6 +2612,7 @@ static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCac
+ /// builds. No list can reuse the old tables then, but the cache still holds
+ /// their position ranges, slab leases and sparse spans. Retire them only if
+ /// already obsolete at the previous sweep, letting normal rebuilds evict them.
++#[cfg(test)]
+ fn take_stale_tables<T>(
+     cache: &std::sync::RwLock<LiveCache<T>>,
+     current: u64,
+@@ -3003,15 +3004,22 @@ pub(crate) fn slots_released(at: usize, len: usize) {
+     if OFF.get().copied() == Some(true) {
+         let mut s = OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+         let keys: Vec<u64> = s.range(from..to).copied().collect();
++        let removed = keys.len() as u64;
+         for k in keys {
+             s.remove(&k);
+         }
++        if removed != 0 {
++            SLOTS_PRUNED.fetch_add(removed, Ordering::Relaxed);
++        }
+         return;
+     }
+     let gone = {
+         let mut s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+         drain_range(&mut s, from, to)
+     };
++    if !gone.is_empty() {
++        SLOTS_PRUNED.fetch_add(gone.len() as u64, Ordering::Relaxed);
++    }
+     drop(gone);
+ }
+ 
+@@ -3223,7 +3231,7 @@ fn tight_vram_for(dedicated: u64) -> bool {
+ }
+ 
+ fn slab_size(tight: bool) -> u64 {
+-    if tight { 2 << 20 } else { crate::heaps::FIXED_TILE_HEAP }
++    if tight { crate::heaps::TIGHT_RT_SLAB } else { crate::heaps::FIXED_TILE_HEAP }
+ }
+ 
+ /// A range larger than half a slab would leave room only for smaller
+@@ -3405,6 +3413,10 @@ static COMPACTED_TO: AtomicU64 = AtomicU64::new(0);
+ static ABANDONED: AtomicU64 = AtomicU64::new(0);
+ static UNREAD_PENDING: AtomicU64 = AtomicU64::new(0);
+ static UNREAD_WRITERS: AtomicU64 = AtomicU64::new(0);
++static UW_SAME_LIST: AtomicU64 = AtomicU64::new(0);
++static UW_CROSS_LIST: AtomicU64 = AtomicU64::new(0);
++static UW_MAX_WRITERS: AtomicU64 = AtomicU64::new(0);
++static SLOTS_PRUNED: AtomicU64 = AtomicU64::new(0);
+ static UNREAD_NO_SLOT: AtomicU64 = AtomicU64::new(0);
+ static UNREAD_ZERO_OR_BAD: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -3439,6 +3451,10 @@ pub(crate) struct RtMemory {
+     pub compact_unread: u64,
+     pub unread_pending: u64,
+     pub unread_writers: u64,
++    pub uw_same_list: u64,
++    pub uw_cross_list: u64,
++    pub uw_max_writers: u64,
++    pub slots_pruned: u64,
+     pub unread_no_slot: u64,
+     pub unread_zero_or_bad: u64,
+     pub title_compacted: u64,
+@@ -3467,6 +3483,10 @@ pub(crate) fn memory() -> RtMemory {
+         compact_unread: get(&C[C_COMPACT_UNREAD]),
+         unread_pending: get(&UNREAD_PENDING),
+         unread_writers: get(&UNREAD_WRITERS),
++        uw_same_list: get(&UW_SAME_LIST),
++        uw_cross_list: get(&UW_CROSS_LIST),
++        uw_max_writers: get(&UW_MAX_WRITERS),
++        slots_pruned: get(&SLOTS_PRUNED),
+         unread_no_slot: get(&UNREAD_NO_SLOT),
+         unread_zero_or_bad: get(&UNREAD_ZERO_OR_BAD),
+         title_compacted: get(&C[C_COMPACTED]),
+@@ -4929,9 +4949,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+                 counter.fetch_add(1, Ordering::Relaxed);
+             }
+         }
+-        (plan, from, reason)
++        let uw_writers = if reason == Some(C_COMPACT_UNREAD) && plan.unread == Some(UnreadReason::Writers) {
++            access.get(&source).map(|a| {
++                UW_MAX_WRITERS.fetch_max(a.writers.len() as u64, Ordering::Relaxed);
++                a.writers.clone()
++            })
++        } else {
++            None
++        };
++        (plan, from, reason, uw_writers)
+     });
+-    let Some((CopyPlan { compact, size, keep_query, .. }, from, reason)) = sized else {
++    let Some((CopyPlan { compact, size, keep_query, .. }, from, reason, uw_writers)) = sized else {
+         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+         discard(dest);
+         return;
+@@ -4969,6 +4997,14 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+         return;
+     }
+     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
++        if let Some(writers) = uw_writers.as_deref() {
++            let id = l.id();
++            if writers.iter().all(|&w| w == id) {
++                UW_SAME_LIST.fetch_add(1, Ordering::Relaxed);
++            } else {
++                UW_CROSS_LIST.fetch_add(1, Ordering::Relaxed);
++            }
++        }
+         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+             discard_previous(dest, previous.as_ref());
+             return;
+@@ -6633,12 +6669,14 @@ fn record_jobs(
+                 if job.count > 0 && instances.is_none() {
+                     Refusal::NoCopy.count();
+                     discard_previous(job.dest, previous.as_ref());
++                    access.release(job.dest);
+                     continue;
+                 }
+                 // Even an empty TLAS may be bound before a later nonempty build.
+                 job.array = instance_array(job.dest, u64::from(job.count) * 4);
+                 if job.array.is_none() {
+                     discard_previous(job.dest, previous.as_ref());
++                    access.release(job.dest);
+                     continue;
+                 }
+             }
+@@ -6684,16 +6722,19 @@ fn record_jobs(
+             };
+             let Some((resource, gpu, lease, span, capacity)) = placed else {
+                 discard_previous(job.dest, previous.as_ref());
++                access.release(job.dest);
+                 continue;
+             };
+             if updating && !previous.as_ref().is_some_and(|s| s.gpu == gpu) {
+                 discard_previous(job.dest, previous.as_ref());
++                access.release(job.dest);
+                 continue;
+             }
+             let standing = previous.as_ref().map(|s| s.size);
+             let Some(size) = build_write_size(flags, info.ResultDataMaxSizeInBytes, standing, capacity) else {
+                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                 discard_previous(job.dest, previous.as_ref());
++                access.release(job.dest);
+                 continue;
+             };
+             // A bottom level's copy: in its own range again where its structure is built in
+@@ -9034,7 +9075,7 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn report(frames: f64) {
+     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+-    for v in [&UNREAD_PENDING, &UNREAD_WRITERS, &UNREAD_NO_SLOT, &UNREAD_ZERO_OR_BAD] {
++    for v in [&UNREAD_PENDING, &UNREAD_WRITERS, &UW_SAME_LIST, &UW_CROSS_LIST, &UW_MAX_WRITERS, &UNREAD_NO_SLOT, &UNREAD_ZERO_OR_BAD] {
+         v.swap(0, Ordering::Relaxed);
+     }
+     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
+@@ -10049,7 +10090,7 @@ mod prebuilt_tests {
+     #[test]
+     fn slab_size_and_dedicated_cutoff_follow_physical_vram() {
+         let gib = 1u64 << 30;
+-        for (dedicated, mib) in [(0, 4), (8 * gib, 2), (10 * gib - 1, 2), (10 * gib, 4), (12 * gib, 4)] {
++        for (dedicated, mib) in [(0, 4), (8 * gib, 1), (10 * gib - 1, 1), (10 * gib, 4), (12 * gib, 4)] {
+             let regular = slab_size(tight_vram_for(dedicated));
+             assert_eq!(regular, mib << 20);
+             let half = regular / 2;
+@@ -10148,7 +10189,7 @@ mod prebuilt_tests {
+         let lengths = |v: &[CompactCandidate]| v.iter().map(|c| c.old_len).collect::<Vec<_>>();
+         let mut tight = found.clone();
+         prioritize(&mut tight, 4, slab_size(true));
+-        assert_eq!(lengths(&tight), [125 * mib, 3 * mib, 2 * mib, mib]);
++        assert_eq!(lengths(&tight), [125 * mib, mib, 3 * mib, 2 * mib]);
+         prioritize(&mut found, 4, slab_size(false));
+         assert_eq!(lengths(&found), [125 * mib, 3 * mib, mib, 2 * mib]);
+         let mut budget = CompactBudget::default();
+-- 
+2.54.0.windows.1
+

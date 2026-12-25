@@ -1,0 +1,10 @@
+{
+  "launch": {
+    "console": "series-s",
+    "rt": "hardware",
+    "asyncCompute": true,
+    "streamBudget": 2560,
+    "keptMipsMb": 128,
+    "rainFix": false
+  }
+}
