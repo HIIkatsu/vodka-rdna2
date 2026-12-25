@@ -1753,18 +1753,39 @@ pub(crate) fn shared(mut p: Pending) -> Arc<Pending> {
     }).clone()
 }
 
+const PIPELINE_NAMES_PRUNE_MIN: usize = 256;
+
+struct PipelineNames {
+    map: HashMap<u64, std::sync::Weak<str>>,
+    next_prune: usize,
+}
+
+impl PipelineNames {
+    fn new() -> Self {
+        Self { map: HashMap::new(), next_prune: PIPELINE_NAMES_PRUNE_MIN }
+    }
+
+    fn insert(&mut self, id: u64, name: std::sync::Weak<str>) {
+        if self.map.len() >= self.next_prune {
+            self.map.retain(|_, weak| weak.strong_count() > 0);
+            self.next_prune = self.map.len().saturating_mul(2).max(PIPELINE_NAMES_PRUNE_MIN);
+        }
+        self.map.insert(id, name);
+    }
+}
+
 /// A weak entry pins the allocation identity without retaining any PSO.
 /// Only retained pipelines enter the index, before made becomes visible.
-static PIPELINE_NAMES: Mutex<Option<HashMap<u64, std::sync::Weak<str>>>> = Mutex::new(None);
+static PIPELINE_NAMES: Mutex<Option<PipelineNames>> = Mutex::new(None);
 
 fn index_pipeline_name(name: &Arc<str>) {
     let mut names = PIPELINE_NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    names.get_or_insert_with(HashMap::new).insert(super::pipeline_id(name), Arc::downgrade(name));
+    names.get_or_insert_with(PipelineNames::new).insert(super::pipeline_id(name), Arc::downgrade(name));
 }
 
 /// Diagnostic lookup only. Never block a crash report behind a compiler.
 pub(super) fn pipeline_name(id: u64) -> Option<Arc<str>> {
-    PIPELINE_NAMES.try_lock().ok()?.as_ref()?.get(&id)?.upgrade()
+    PIPELINE_NAMES.try_lock().ok()?.as_ref()?.map.get(&id)?.upgrade()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -5213,6 +5234,22 @@ mod tests {
         drop(base);
         assert!(pipeline_name(id).is_none());
         assert!(pipeline_name(0).is_none());
+    }
+
+    #[test]
+    fn pipeline_names_prune_dead_weak_entries_at_threshold() {
+        use crate::pipeline::pipeline_id;
+        let mut names = PipelineNames::new();
+        let live: Arc<str> = Arc::from("live-pso");
+        let live_id = pipeline_id(&live);
+        names.insert(live_id, Arc::downgrade(&live));
+        for i in 1..=PIPELINE_NAMES_PRUNE_MIN {
+            let dead: Arc<str> = Arc::from(format!("dead-{i}"));
+            names.insert(pipeline_id(&dead), Arc::downgrade(&dead));
+        }
+        assert_eq!(names.map.len(), 2);
+        assert!(names.map.contains_key(&live_id));
+        assert_eq!(names.next_prune, PIPELINE_NAMES_PRUNE_MIN);
     }
 
     #[test]

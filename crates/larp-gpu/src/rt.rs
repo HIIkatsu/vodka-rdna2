@@ -134,6 +134,11 @@ const POOL_MB: u64 = 512;
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
+const TIGHT_POOL_CHUNK: u64 = 256 << 10;
+
+fn pool_chunk(tight: bool) -> u64 {
+    if tight { TIGHT_POOL_CHUNK } else { POOL_CHUNK }
+}
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -252,9 +257,10 @@ fn lighting_needs_setup_failure_or_unanswered_work() {
     }
 }
 
+static OFF: OnceLock<bool> = OnceLock::new();
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
         let value = std::env::var("LARP_RT").unwrap_or_default();
         match value.trim().to_ascii_lowercase().as_str() {
@@ -399,7 +405,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let sparse = if off() {
         None
     } else {
-        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+        Sparse::new(size, pool_chunk(tight_vram()), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
     };
     let pool = match &sparse {
         Some(s) => {
@@ -1213,6 +1219,21 @@ impl Structure {
         let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
     }
+
+    fn compacted_size_or_reason(&self) -> Result<u64, UnreadReason> {
+        let current = if self.refitted { self.updated.as_ref() } else { self.compacted.as_ref() };
+        let Some(slot) = current else { return Err(UnreadReason::NoSlot) };
+        let n = Self::qword(slot);
+        if n != 0 && n <= self.size { Ok(n) } else { Err(UnreadReason::ZeroOrBad) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreadReason {
+    Pending,
+    Writers,
+    NoSlot,
+    ZeroOrBad,
 }
 
 fn checked_compacted_size<T>(
@@ -1250,9 +1271,89 @@ unsafe impl Send for PostBuild {}
 unsafe impl Sync for PostBuild {}
 
 const POST_ZERO_BYTES: u64 = 64 * 1024;
+const STAGING_POOL_MAX: usize = 4;
+
+struct StagingPool(Vec<(u64, ID3D12Resource)>);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for StagingPool {}
+
+static STAGING_POOL: Mutex<StagingPool> = Mutex::new(StagingPool(Vec::new()));
+
+fn pool_staging_take<T>(pool: &mut Vec<(u64, T)>, need: u64) -> Option<(u64, T)> {
+    if need == 0 || need > POST_ZERO_BYTES {
+        return None;
+    }
+    let index = pool.iter().enumerate()
+        .filter(|(_, (cap, _))| *cap >= need)
+        .min_by_key(|(_, (cap, _))| *cap)
+        .map(|(i, _)| i)?;
+    Some(pool.swap_remove(index))
+}
+
+/// Inserts `resource` if pooled (`0 < cap <= POST_ZERO_BYTES`) and under
+/// [`STAGING_POOL_MAX`]; otherwise returns it so the caller drops it off-lock.
+fn pool_staging_return<T>(pool: &mut Vec<(u64, T)>, cap: u64, resource: T) -> Option<T> {
+    if cap == 0 || cap > POST_ZERO_BYTES || pool.len() >= STAGING_POOL_MAX {
+        return Some(resource);
+    }
+    pool.push((cap, resource));
+    None
+}
+
+/// Reusable `DEFAULT` UAV buffer for staged compacted-size queries. Returned on
+/// drop after the last owning `HostList` resets (never before GPU completion).
+struct PooledStaging {
+    resource: Option<ID3D12Resource>,
+    cap: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PooledStaging {}
+// SAFETY: as above.
+unsafe impl Sync for PooledStaging {}
+
+impl PooledStaging {
+    fn unpooled(resource: ID3D12Resource) -> Arc<Self> {
+        Arc::new(Self { resource: Some(resource), cap: 0 })
+    }
+
+    fn take(need: u64) -> Option<Arc<Self>> {
+        let rounded = need.max(256).next_multiple_of(256);
+        if rounded <= POST_ZERO_BYTES {
+            let hit = {
+                let mut p = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool_staging_take(&mut p.0, rounded)
+            };
+            if let Some((cap, resource)) = hit {
+                return Some(Arc::new(Self { resource: Some(resource), cap }));
+            }
+            let cap = rounded.next_multiple_of(64 << 10).min(POST_ZERO_BYTES);
+            let resource = buffer(cap, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries")?;
+            return Some(Arc::new(Self { resource: Some(resource), cap }));
+        }
+        let resource = buffer(rounded, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries")?;
+        Some(Self::unpooled(resource))
+    }
+
+    fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("live staging buffer")
+    }
+}
+
+impl Drop for PooledStaging {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            let extra = {
+                let mut p = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool_staging_return(&mut p.0, self.cap, resource)
+            };
+            drop(extra);
+        }
+    }
+}
 
 struct QueryStaging<'a> {
-    buffer: ID3D12Resource,
+    buffer: Arc<PooledStaging>,
     zeros: &'a ID3D12Resource,
 }
 
@@ -1266,7 +1367,7 @@ struct PostBuildOutput<'a> {
 impl PostBuildOutput<'_> {
     /// Query destination and source for GPU copies. READBACK stays in COPY_DEST.
     fn gpu(&self) -> &ID3D12Resource {
-        self.staging.as_ref().map_or(&self.mapped.resource, |s| &s.buffer)
+        self.staging.as_ref().map_or(&self.mapped.resource, |s| s.buffer.resource())
     }
 
     /// Clear on every execution, including replay. A reused heap or a prior
@@ -1282,10 +1383,10 @@ impl PostBuildOutput<'_> {
             let len = (bytes - offset).min(POST_ZERO_BYTES);
             // SAFETY: the buffer promotes from COMMON to COPY_DEST on first use.
             // The upload is permanent and each copy fits the published prefix.
-            unsafe { list.CopyBufferRegion(&staging.buffer, offset, staging.zeros, 0, len) };
+            unsafe { list.CopyBufferRegion(staging.buffer.resource(), offset, staging.zeros, 0, len) };
             offset += len;
         }
-        transition(&staging.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        transition(staging.buffer.resource(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
     }
 
     /// Called after the query UAV has transitioned to COPY_SOURCE. That
@@ -1293,9 +1394,16 @@ impl PostBuildOutput<'_> {
     fn finish(&self, list: &ID3D12GraphicsCommandList, slots: u32, keep: impl Fn(&ID3D12Resource)) {
         keep(&self.mapped.resource);
         if let Some(staging) = &self.staging {
-            keep(&staging.buffer);
             // SAFETY: both buffers cover the published prefix and are held through execution.
-            unsafe { list.CopyBufferRegion(&self.mapped.resource, 0, &staging.buffer, 0, 8 * u64::from(slots)) };
+            unsafe { list.CopyBufferRegion(&self.mapped.resource, 0, staging.buffer.resource(), 0, 8 * u64::from(slots)) };
+        }
+    }
+
+    /// Hold the pooled query UAV on `list` until reset so it returns only
+    /// after every execution (including replays) completes.
+    fn hold_staging(&self, list: &HostList) {
+        if let Some(staging) = &self.staging {
+            list.hold(Box::new(Arc::clone(&staging.buffer)));
         }
     }
 }
@@ -1397,6 +1505,7 @@ struct CopyPlan {
     compact: Option<u64>,
     size: u64,
     keep_query: bool,
+    unread: Option<UnreadReason>,
 }
 
 /// Both kinds are copied to the title, but only a GPU slot gets a post-build query.
@@ -1415,6 +1524,7 @@ impl SizeSlot {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn copy_plan<T>(
     versions: &Versions<T>,
     access: Option<&CopyAccess>,
@@ -1423,11 +1533,35 @@ fn copy_plan<T>(
     keep_whole: bool,
     query: impl FnOnce(&T) -> Option<u64>,
 ) -> CopyPlan {
-    let stable = versions.submitted.as_ref().filter(|_| {
-        versions.pending.is_empty() && access.is_none_or(|a| a.writers.is_empty())
-    });
-    let compact = stable.filter(|_| compact_requested && !keep_whole).and_then(|g| query(&g.data));
-    CopyPlan { compact, size: compact.unwrap_or(size), keep_query: stable.is_some() }
+    copy_plan_with_reason(versions, access, size, compact_requested, keep_whole, |g| {
+        query(g).ok_or(UnreadReason::ZeroOrBad)
+    })
+}
+
+fn copy_plan_with_reason<T>(
+    versions: &Versions<T>,
+    access: Option<&CopyAccess>,
+    size: u64,
+    compact_requested: bool,
+    keep_whole: bool,
+    query: impl FnOnce(&T) -> Result<u64, UnreadReason>,
+) -> CopyPlan {
+    let (stable, unread) = if versions.submitted.is_none() || !versions.pending.is_empty() {
+        (None, Some(UnreadReason::Pending))
+    } else if access.is_some_and(|a| !a.writers.is_empty()) {
+        (None, Some(UnreadReason::Writers))
+    } else {
+        (versions.submitted.as_ref(), None)
+    };
+    let (compact, unread) = match stable {
+        Some(g) if compact_requested && !keep_whole => match query(&g.data) {
+            Ok(n) => (Some(n), None),
+            Err(why) => (None, Some(why)),
+        },
+        Some(_) => (None, None),
+        None => (None, if compact_requested && !keep_whole { unread } else { None }),
+    };
+    CopyPlan { compact, size: compact.unwrap_or(size), keep_query: stable.is_some(), unread }
 }
 
 static COPY_ACCESS: Mutex<BTreeMap<u64, CopyAccess>> = Mutex::new(BTreeMap::new());
@@ -2483,7 +2617,17 @@ fn take_stale_tables<T>(
     current: u64,
     previous: &AtomicU64,
 ) -> Option<LiveCache<T>> {
-    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    take_stale_tables_at(cache, current, previous, false)
+}
+
+fn take_stale_tables_at<T>(
+    cache: &std::sync::RwLock<LiveCache<T>>,
+    current: u64,
+    previous: &AtomicU64,
+    immediate: bool,
+) -> Option<LiveCache<T>> {
+    let prev = previous.swap(current, Ordering::Relaxed);
+    let cutoff = if immediate { current } else { prev.min(current) };
     // Skip a busy cache. In particular a rebuild can be uploading a table.
     let mut kept = cache.try_write().ok()?;
     if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
@@ -2496,14 +2640,30 @@ fn take_stale_tables<T>(
     Some(std::mem::replace(&mut *kept, empty))
 }
 
+fn trim_staging_pool() {
+    if !crate::cardmem::tight_budget() && crate::cardmem::pressure_level() < 3 {
+        return;
+    }
+    let drained = {
+        let mut p = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut p.0)
+    };
+    if !drained.is_empty() {
+        let bytes = drained.iter().map(|(cap, _)| *cap).sum();
+        crate::host::release_later(vec![StagingPool(drained)], bytes);
+    }
+}
+
 /// Once per host sweep. Retire outside the cache lock. Recordings and
 /// standing top levels keep their own references to the resources they use.
 pub(crate) fn trim_live_tables() {
     if made().is_some() {
         trim_transients();
+        trim_staging_pool();
     }
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
-    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+    let immediate = crate::cardmem::pressure_level() >= 3;
+    if let Some(old) = take_stale_tables_at(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS, immediate) {
         crate::host::retire(old);
     }
 }
@@ -2827,6 +2987,113 @@ fn ended(_at: u64, gone: Option<Displaced>) {
 /// Called under the title's pager lock and the allocator's, from a title thread: this module's
 /// locks are taken in MAP -> HEAP_SLOTS order. Retirement and resource drops
 /// happen outside both locks. Neither is held when acquiring the pager's locks.
+fn drain_range<V>(map: &mut BTreeMap<u64, V>, from: u64, to: u64) -> Vec<V> {
+    let keys: Vec<u64> = map.range(from..to).map(|(&k, _)| k).collect();
+    keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+/// Prunes post-build staging slots whose GPU-owned title range was released.
+/// Drops retained `PostBuild` buffers outside the `SLOTS` leaf lock.
+pub(crate) fn slots_released(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let from = at as u64;
+    let to = from.saturating_add(len as u64);
+    if OFF.get().copied() == Some(true) {
+        let mut s = OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = s.range(from..to).copied().collect();
+        for k in keys {
+            s.remove(&k);
+        }
+        return;
+    }
+    let gone = {
+        let mut s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        drain_range(&mut s, from, to)
+    };
+    drop(gone);
+}
+
+#[cfg(test)]
+mod rt_leak_fix_tests {
+    use super::*;
+
+    #[test]
+    fn drain_range_removes_only_half_open_span() {
+        let mut map = BTreeMap::from([(0x100u64, 1), (0x180, 2), (0x200, 3), (0x300, 4)]);
+        let gone = drain_range(&mut map, 0x100, 0x200);
+        assert_eq!(gone, vec![1, 2]);
+        assert_eq!(map.into_keys().collect::<Vec<_>>(), vec![0x200, 0x300]);
+    }
+
+    #[test]
+    fn tight_pool_chunk_is_four_d3d12_tiles() {
+        assert_eq!(pool_chunk(false), 1 << 20);
+        assert_eq!(pool_chunk(true), 256 << 10);
+        assert!(pool_chunk(true).is_multiple_of(64 << 10));
+    }
+
+    #[test]
+    fn copy_plan_reports_each_unread_reason() {
+        let mut v = Versions::<Option<u64>>::new();
+        let pending_only = v.record_on(Some(512), false, 1);
+        let plan = copy_plan_with_reason(&v, None, 4096, true, false, |_| panic!("unsubmitted"));
+        assert_eq!(plan.unread, Some(UnreadReason::Pending));
+        v.submit(&pending_only, false).unwrap();
+
+        let mut access = CopyAccess::default();
+        assert!(access.write(1));
+        let plan = copy_plan_with_reason(&v, Some(&access), 4096, true, false, |_| panic!("writer"));
+        assert_eq!(plan.unread, Some(UnreadReason::Writers));
+
+        access.writers.clear();
+        let no_slot = copy_plan_with_reason(&v, Some(&access), 4096, true, false, |_| Err(UnreadReason::NoSlot));
+        assert_eq!(no_slot.unread, Some(UnreadReason::NoSlot));
+        let zero = copy_plan_with_reason(&v, Some(&access), 4096, true, false, |_| Err(UnreadReason::ZeroOrBad));
+        assert_eq!(zero.unread, Some(UnreadReason::ZeroOrBad));
+        let ok = copy_plan_with_reason(&v, Some(&access), 4096, true, false, |_| Ok(1024));
+        assert_eq!((ok.compact, ok.size, ok.unread), (Some(1024), 1024, None));
+        let clone = copy_plan_with_reason(&v, Some(&access), 4096, false, false, |_| panic!("clone"));
+        assert_eq!(clone.unread, None);
+    }
+
+    #[test]
+    fn take_stale_tables_at_retires_in_one_sweep_under_pressure() {
+        let cache = std::sync::RwLock::new(LiveCache {
+            at: 1,
+            shared: Some(Arc::new(10u32)),
+            ..LiveCache::new()
+        });
+        let previous = AtomicU64::new(1);
+        assert!(take_stale_tables_at(&cache, 2, &previous, false).is_none());
+        let cache2 = std::sync::RwLock::new(LiveCache {
+            at: 1,
+            shared: Some(Arc::new(20u32)),
+            ..LiveCache::new()
+        });
+        let previous2 = AtomicU64::new(1);
+        assert!(take_stale_tables_at(&cache2, 2, &previous2, true).is_some());
+    }
+
+    #[test]
+    fn staging_pool_caps_at_four_and_skips_oversized() {
+        let mut pool = Vec::<(u64, u32)>::new();
+        assert_eq!(pool_staging_return(&mut pool, POST_ZERO_BYTES + 1, 99), Some(99));
+        assert!(pool.is_empty());
+        assert_eq!(pool_staging_return(&mut pool, 0, 98), Some(98));
+        assert!(pool.is_empty());
+        for i in 0..STAGING_POOL_MAX {
+            assert_eq!(pool_staging_return(&mut pool, 64 << 10, i as u32), None);
+        }
+        assert_eq!(pool_staging_return(&mut pool, 64 << 10, 42), Some(42));
+        assert_eq!(pool.len(), STAGING_POOL_MAX);
+        assert!(pool_staging_take(&mut pool, POST_ZERO_BYTES + 1).is_none());
+        assert!(pool_staging_take(&mut pool, 256).is_some());
+        assert_eq!(pool.len(), STAGING_POOL_MAX - 1);
+    }
+}
+
 pub(crate) fn released(at: usize, len: usize) {
     if made().is_none() || len == 0 {
         return;
@@ -3136,6 +3403,10 @@ static COMPACTED: AtomicU64 = AtomicU64::new(0);
 static COMPACTED_FROM: AtomicU64 = AtomicU64::new(0);
 static COMPACTED_TO: AtomicU64 = AtomicU64::new(0);
 static ABANDONED: AtomicU64 = AtomicU64::new(0);
+static UNREAD_PENDING: AtomicU64 = AtomicU64::new(0);
+static UNREAD_WRITERS: AtomicU64 = AtomicU64::new(0);
+static UNREAD_NO_SLOT: AtomicU64 = AtomicU64::new(0);
+static UNREAD_ZERO_OR_BAD: AtomicU64 = AtomicU64::new(0);
 
 /// Count one allocation or one recording, including cancellation and replay.
 struct CountedBytes(&'static AtomicU64, u64);
@@ -3166,7 +3437,13 @@ pub(crate) struct RtMemory {
     pub transient: u64,
     pub live_tables: u64,
     pub compact_unread: u64,
+    pub unread_pending: u64,
+    pub unread_writers: u64,
+    pub unread_no_slot: u64,
+    pub unread_zero_or_bad: u64,
     pub title_compacted: u64,
+    pub title_compacted_from: u64,
+    pub title_compacted_to: u64,
     pub prebuilt_compacted: u64,
     pub compacted_from: u64,
     pub compacted_to: u64,
@@ -3188,7 +3465,13 @@ pub(crate) fn memory() -> RtMemory {
         transient: get(&TRANSIENT),
         live_tables: get(&LIVE_TABLES),
         compact_unread: get(&C[C_COMPACT_UNREAD]),
+        unread_pending: get(&UNREAD_PENDING),
+        unread_writers: get(&UNREAD_WRITERS),
+        unread_no_slot: get(&UNREAD_NO_SLOT),
+        unread_zero_or_bad: get(&UNREAD_ZERO_OR_BAD),
         title_compacted: get(&C[C_COMPACTED]),
+        title_compacted_from: get(&C[C_COMPACTED_FROM]),
+        title_compacted_to: get(&C[C_COMPACTED_TO]),
         prebuilt_compacted: get(&COMPACTED),
         compacted_from: get(&COMPACTED_FROM),
         compacted_to: get(&COMPACTED_TO),
@@ -3286,12 +3569,10 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
                         crate::sparse::whole(Class::Structures);
                         Some(crate::heaps::Kind::Card)
                     }
-                    // Select by backing heap, not by the size of a shared
-                    // slice. Two 2 MiB slabs fit the same fixed 4 MiB heap.
-                    Backing::Slab { own } => {
-                        let heap = if own { size } else { crate::heaps::FIXED_TILE_HEAP };
-                        crate::heaps::rt_slab_kind(heap, own)
-                    }
+                    // Pass the actual slab size so tight 2 MiB regular slabs are
+                    // committed individually instead of pinning a sibling half of
+                    // a 4 MiB fixed-tile heap alongside block tiles and positions.
+                    Backing::Slab { own } => crate::heaps::rt_slab_kind(size, own),
                 };
                 let resource = match kind {
                     Some(kind) => buffer_in(size, STATE, what, kind)?,
@@ -4621,13 +4902,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let from = versions.latest().unwrap().clone();
         let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
         let keep_whole = ready.rt_host.keep_whole(from.updatable);
-        let plan = copy_plan(
+        let plan = copy_plan_with_reason(
             versions,
             access.get(&source),
             from.size,
             mode == COMPACT && from.compactable,
             keep_whole,
-            Structure::compacted_size,
+            Structure::compacted_size_or_reason,
         );
         let reason = if mode == COMPACT && plan.compact.is_none() {
             from.clone_reason(keep_whole)
@@ -4636,10 +4917,21 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         };
         if let Some(why) = reason {
             C[why].fetch_add(1, Ordering::Relaxed);
+            if why == C_COMPACT_UNREAD
+                && let Some(unread) = plan.unread
+            {
+                let counter = match unread {
+                    UnreadReason::Pending => &UNREAD_PENDING,
+                    UnreadReason::Writers => &UNREAD_WRITERS,
+                    UnreadReason::NoSlot => &UNREAD_NO_SLOT,
+                    UnreadReason::ZeroOrBad => &UNREAD_ZERO_OR_BAD,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
         }
         (plan, from, reason)
     });
-    let Some((CopyPlan { compact, size, keep_query }, from, reason)) = sized else {
+    let Some((CopyPlan { compact, size, keep_query, .. }, from, reason)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         discard(dest);
         return;
@@ -4816,6 +5108,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 )]);
             }
             post.finish(&l.list, 1, |r| l.keep(r));
+            post.hold_staging(l);
         }
         recording.attach(l);
         if let Some(n) = compact {
@@ -6657,7 +6950,7 @@ fn record_jobs(
             }) {
                 let barriers = inter_build.get_or_init(|| {
                     let title_scratch = jobs.iter().filter_map(|j| j.scratch.as_ref().map(|s| &s.2));
-                    let staged = post.as_ref().and_then(|p| p.staging.as_ref()).map(|s| &s.buffer);
+                    let staged = post.as_ref().and_then(|p| p.staging.as_ref()).map(|s| s.buffer.resource());
                     build_barriers(scoped, destinations.clone().chain(staged), title_scratch)
                 });
                 l4.ResourceBarrier(barriers);
@@ -6690,6 +6983,7 @@ fn record_jobs(
     }
     if let Some(p) = &post {
         p.finish(&l.list, slots, |r| l.keep(r));
+        p.hold_staging(l);
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
@@ -7193,7 +7487,7 @@ fn post_build(qwords: u64, policy: &crate::vendor::HostPolicy) -> Option<PostBui
                 unsafe { data.write_bytes(0, POST_ZERO_BYTES as usize) };
                 Some(upload)
             }).as_ref()?;
-            let buffer = buffer(bytes, D3D12_RESOURCE_STATE_COMMON, "host ray tracing: size queries")?;
+            let buffer = PooledStaging::take(bytes)?;
             let staging = QueryStaging { buffer, zeros };
             let resource = host.read_back_buffer(pool, bytes)?;
             let mut data = std::ptr::null_mut();
@@ -8740,6 +9034,9 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+    for v in [&UNREAD_PENDING, &UNREAD_WRITERS, &UNREAD_NO_SLOT, &UNREAD_ZERO_OR_BAD] {
+        v.swap(0, Ordering::Relaxed);
+    }
     let pc: Vec<Vec<u64>> = P.iter().map(|p| p.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect()).collect();
     let declared = std::mem::take(&mut *DECLARED.lock().unwrap_or_else(|e| e.into_inner()));
     let per = |i: usize| c[i] as f64 / frames;
@@ -10851,7 +11148,10 @@ mod cpu_overhaul_tests {
         let mut output = super::PostBuildOutput { mapped: mapped.clone(), staging: None };
         assert_eq!(output.gpu().as_raw(), mapped.resource.as_raw());
         let zeros = warp_buffer_of(&device, super::POST_ZERO_BYTES).unwrap();
-        output.staging = Some(super::QueryStaging { buffer: warp_buffer(&device).unwrap(), zeros: &zeros });
+        output.staging = Some(super::QueryStaging {
+            buffer: super::PooledStaging::unpooled(warp_buffer(&device).unwrap()),
+            zeros: &zeros,
+        });
         assert_ne!(output.gpu().as_raw(), mapped.resource.as_raw());
         // Structure and title slots must still refer to the mapped buffer after reset.
         drop(output);
@@ -10887,7 +11187,10 @@ mod cpu_overhaul_tests {
             readback.Map(0, None, Some(&mut ptr)).unwrap();
             let output = PostBuildOutput {
                 mapped: Arc::new(PostBuild { resource: readback, data: ptr.cast() }),
-                staging: Some(QueryStaging { buffer: staging, zeros: &zeros }),
+                staging: Some(QueryStaging {
+                    buffer: super::PooledStaging::unpooled(staging),
+                    zeros: &zeros,
+                }),
             };
             let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {

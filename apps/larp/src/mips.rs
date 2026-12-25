@@ -2091,10 +2091,33 @@ pub unsafe fn plain_layout(block: usize) -> usize {
     Box::leak(Box::new(layout)) as *mut PlainLayout as usize
 }
 
+fn view_image_key(bytes: &[u8]) -> (usize, u64) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(bytes);
+    (bytes.len(), hasher.finish())
+}
+
 /// The plain images given to the views, kept for the process's life (as
 /// the title keeps the address it put in a view; a fill after the title's
-/// teardown cleared a view adds one).
-static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+/// teardown cleared a view adds one). Identical images are deduplicated so
+/// repeated fills of the same texture reuse the existing stable allocation.
+static VIEW_IMAGES: Mutex<Option<HashMap<(usize, u64), Vec<Box<[u8]>>>>> = Mutex::new(None);
+
+fn store_view_image(plain: Box<[u8]>) -> u64 {
+    store_view_image_at(view_image_key(&plain), plain)
+}
+
+fn store_view_image_at(key: (usize, u64), plain: Box<[u8]>) -> u64 {
+    let mut images = VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = images.get_or_insert_with(HashMap::new).entry(key).or_default();
+    if let Some(existing) = bucket.iter().find(|entry| entry.as_ref() == plain.as_ref()) {
+        return existing.as_ptr() as u64;
+    }
+    let texels = plain.as_ptr() as u64;
+    bucket.push(plain);
+    texels
+}
 
 /// The fill of view `index` (`larp_game::mips::Mips::fills`), the
 /// title's lines: once (the view's address 0 until then), the texture
@@ -2204,8 +2227,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
-        let texels = plain.as_ptr() as u64;
-        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        let texels = store_view_image(plain);
         (layout, texels)
     }
 }
@@ -2818,5 +2840,23 @@ mod row_tests {
         assert_eq!(&*rows_memory(handle, 32).unwrap(), &[1; 32]);
         assert!(ROWS_MISSING.lock().unwrap().remove(&handle));
         layer::field_names(handle, false);
+    }
+
+    #[test]
+    fn view_images_deduplicate_identical_bytes_and_keep_stable_addresses() {
+        let a = vec![7u8, 8, 9, 10].into_boxed_slice();
+        let b = vec![7u8, 8, 9, 10].into_boxed_slice();
+        let c = vec![1u8, 2, 3, 4].into_boxed_slice();
+        let ptr_a = store_view_image(a);
+        let ptr_b = store_view_image(b);
+        let ptr_c = store_view_image(c);
+        assert_eq!(ptr_a, ptr_b);
+        assert_ne!(ptr_a, ptr_c);
+        let forced_key = (4, 0xDEAD_BEEF);
+        let x1 = store_view_image_at(forced_key, vec![10, 20, 30, 40].into_boxed_slice());
+        let y = store_view_image_at(forced_key, vec![10, 20, 30, 41].into_boxed_slice());
+        let x2 = store_view_image_at(forced_key, vec![10, 20, 30, 40].into_boxed_slice());
+        assert_ne!(x1, y);
+        assert_eq!(x1, x2);
     }
 }

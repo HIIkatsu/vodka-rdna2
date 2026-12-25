@@ -160,8 +160,9 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
-/// The copy plans of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+/// The copy plans of [`alias`], by the placed view's texture, paired with the
+/// source texture so releasing either drops any staged buffer immediately.
+static THROUGH: Mutex<Option<HashMap<usize, (usize, Arc<AliasPlan>)>>> = Mutex::new(None);
 
 /// W5A, adapted from recompdev/tequila 49973e7 (GPL-3.0). Even the
 /// first copy can follow a shader read in another list of the same
@@ -215,8 +216,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         match map.get(&(placed as usize)) {
-            Some(plan) => plan.clone(),
-            None => {
+            Some((src, plan)) if *src == source as usize => plan.clone(),
+            _ => {
                 // SAFETY: live textures.
                 let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 if alias_direct_enabled() && direct_copy_compatible(&of_from, &of_to) {
@@ -230,7 +231,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         "alias copies: using direct CopyResource (LARP_ALIAS_DIRECT)"
                     );
                     let plan = Arc::new(AliasPlan::Direct);
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(placed as usize, (source as usize, plan.clone()));
                     plan
                 } else {
                     // Levels times layers (a volume's slices are one part).
@@ -306,7 +307,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         buffer,
                         parts: of_written.into_iter().zip(of_read).collect(),
                     }));
-                    map.insert(placed as usize, plan.clone());
+                    map.insert(placed as usize, (source as usize, plan.clone()));
                     plan
                 }
             }
@@ -514,10 +515,17 @@ pub(crate) fn forget(resource: usize) {
     // lines of `placed_in_host_written` were views in memory a released
     // texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
+    let gone: Vec<Arc<AliasPlan>> = {
+        let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        match through.as_mut() {
+            Some(through) => through
+                .extract_if(|&placed, (src, _)| placed == resource || *src == resource)
+                .map(|(_, (_, plan))| plan)
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    drop(gone);
 }
 
 /// Diagnostics, since the last line and since the start: uses of a texture

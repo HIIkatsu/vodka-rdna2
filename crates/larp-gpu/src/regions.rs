@@ -1100,16 +1100,21 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     true
 }
 
-/// The taken buffer at `start` is no longer the GPU's (its release, or a
-/// creation that failed). False if none was taken there.
-pub(crate) fn untake(start: usize) -> bool {
+/// Like [`untake`], returning the released `(start, end)` range.
+pub(crate) fn untake_range(start: usize) -> Option<(usize, usize)> {
     let mut owned = OWNED.write();
-    let Some(end) = owned.remove_taken(start) else { return false };
+    let end = owned.remove_taken(start)?;
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
     TAKEN_NOW[0].fetch_sub(1, Relaxed);
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
     OWNED.fast.publish(&owned);
-    true
+    Some((start, end))
+}
+
+/// The taken buffer at `start` is no longer the GPU's (its release, or a
+/// creation that failed). False if none was taken there.
+pub(crate) fn untake(start: usize) -> bool {
+    untake_range(start).is_some()
 }
 
 /// Taken buffers now and their bytes.

@@ -221,7 +221,7 @@ impl Memory {
     /// Gives the page of `address` its copy, if it has none and the memory
     /// is the title's; why not, if it has none after. A page that has one is
     /// noted used this frame.
-    fn map(&mut self, address: u64) -> Result<(), &'static str> {
+    fn map(&mut self, address: u64, retired: &mut Vec<Arc<Shadow>>) -> Result<(), &'static str> {
         let page = address / PAGE;
         // The last entry stays empty: addresses past the directory read it.
         if page >= u64::from(MEMORY_PAGES) - 1 {
@@ -269,7 +269,7 @@ impl Memory {
         let n = match self.by_shadow.get(&key) {
             Some(&n) => n as usize,
             None => {
-                let Some(n) = self.number() else {
+                let Some((n, evicted)) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -281,6 +281,9 @@ impl Memory {
                     });
                     return Err("no number left for another copy");
                 };
+                if let Some(evicted) = evicted {
+                    retired.push(evicted);
+                }
                 self.handed += 1;
                 self.by_shadow.insert(key, n as u32);
                 // Every page the copy holds whole, not only the one asked
@@ -365,13 +368,14 @@ impl Memory {
     /// A free number (index into `copies`, whose entry is then None): a
     /// new one while there are, else one given back, else the one whose
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
-    fn number(&mut self) -> Option<usize> {
+    /// Returns any evicted shadow so the caller can retire it outside `MEMORY`.
+    fn number(&mut self) -> Option<(usize, Option<Arc<Shadow>>)> {
         if let Some(n) = self.free.pop() {
-            return Some(n as usize);
+            return Some((n as usize, None));
         }
         if self.copies.len() < COPIES as usize {
             self.copies.push(None);
-            return Some(self.copies.len() - 1);
+            return Some((self.copies.len() - 1, None));
         }
         let n = self
             .copies
@@ -381,19 +385,16 @@ impl Memory {
             .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
-        self.give_back(n);
-        self.free.pop().map(|n| n as usize)
+        let evicted = self.give_back(n);
+        self.free.pop().map(|n| (n as usize, evicted))
     }
 
     /// Takes number `n` (an index) from its copy: the directory pages that
-    /// show it are emptied (a shader that reaches one notes a fault), the
-    /// view heaps' slots show the next copy given the number when they are
-    /// next brought up to date, and the copy is let go by its other holders
-    /// in their time.
-    fn give_back(&mut self, n: usize) {
-        let Some(c) = self.copies.get_mut(n).and_then(Option::take) else {
-            return;
-        };
+    /// show it are emptied (a shader that reaches one notes a fault), `handed`
+    /// advances so view heaps clear the stale UAV slot on their next update,
+    /// and the shadow is returned so the caller retires it after the GPU fence.
+    fn give_back(&mut self, n: usize) -> Option<Arc<Shadow>> {
+        let c = self.copies.get_mut(n).and_then(Option::take)?;
         for &page in &c.pages {
             if self.entry(u64::from(page)).0 == n as u32 + 1 {
                 self.empty(u64::from(page));
@@ -401,12 +402,14 @@ impl Memory {
         }
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
+        self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(c.shadow)
     }
 
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
-    fn take_faults(&mut self) {
+    fn take_faults(&mut self, retired: &mut Vec<Arc<Shadow>>) {
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a
@@ -432,15 +435,15 @@ impl Memory {
             }
         }
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            let _ = self.map(u64::from(page) * PAGE, retired);
         }
     }
 
     /// What a dispatch names: the copy around `address` and the 4 MiB
     /// after it.
-    fn name(&mut self, address: u64) {
-        let _ = self.map(address);
-        let _ = self.map((address & !(CELL - 1)) + CELL);
+    fn name(&mut self, address: u64, retired: &mut Vec<Arc<Shadow>>) {
+        let _ = self.map(address, retired);
+        let _ = self.map((address & !(CELL - 1)) + CELL, retired);
     }
 }
 
@@ -461,6 +464,47 @@ pub(crate) fn forget_heap(host: &HostHeap) {
         .as_mut()
         .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
     drop(gone);
+}
+
+const SWEEP_IDLE_PRESSURE: u64 = 120;
+const SWEEP_IDLE_CALM: u64 = 300;
+
+fn idle_frames_for(pressure: u32, over_budget: bool) -> u64 {
+    if pressure >= 3 || over_budget { SWEEP_IDLE_PRESSURE } else { SWEEP_IDLE_CALM }
+}
+
+/// Reclaims idle numbered copies from the raw-address directory so their
+/// `Arc<Shadow>` references drop (unblocking `shadow::let_go_idle`). Uses
+/// `try_lock` and retires evicted shadows outside `MEMORY` after clearing
+/// directory entries and bumping `handed`.
+pub(crate) fn sweep() {
+    let now = crate::frame::current();
+    let pressure = crate::cardmem::pressure_level();
+    let over_budget = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+    let idle = idle_frames_for(pressure, over_budget);
+    let gone = {
+        let Ok(mut guard) = MEMORY.try_lock() else { return };
+        let Some(m) = guard.as_mut() else { return };
+        let stale: Vec<usize> = m
+            .copies
+            .iter()
+            .enumerate()
+            .filter_map(|(n, c)| {
+                let c = c.as_ref()?;
+                (c.used.get().saturating_add(idle) <= now).then_some(n)
+            })
+            .collect();
+        let mut gone = Vec::with_capacity(stale.len());
+        for n in stale {
+            if let Some(shadow) = m.give_back(n) {
+                gone.push(shadow);
+            }
+        }
+        gone
+    };
+    if !gone.is_empty() {
+        crate::host::retire(gone);
+    }
 }
 
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
@@ -572,130 +616,131 @@ pub(crate) fn ready(
     constants: &[u32],
     writes: bool,
 ) -> Option<Ready> {
-    let mut guard = memory();
-    if guard.is_none() {
-        *guard = Memory::new();
-    }
-    let m = guard.as_mut()?;
-    let frame = crate::frame::current();
-    m.now = frame;
-    if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.take_faults();
-    }
-    for &address in addresses {
-        m.name(address);
-    }
-    // A title address in two constants (low dword, then bits 32 to 39), or
-    // in one in 256-byte units. A constant that only looks like one names
-    // memory nothing reads; one that is not the title's memory is refused.
-    for (i, &c) in constants.iter().enumerate() {
-        if let Some(&high) = constants.get(i + 1)
-            && (1..=0xFF).contains(&high)
-            && c >= 0x1_0000
-        {
-            m.name(u64::from(c) | u64::from(high) << 32);
+    let mut retired = Vec::new();
+    let result = (|| {
+        let mut guard = memory();
+        if guard.is_none() {
+            *guard = Memory::new();
         }
-        if c >= 0x0100_0000 {
-            m.name(u64::from(c) << 8);
+        let m = guard.as_mut()?;
+        let frame = crate::frame::current();
+        m.now = frame;
+        if m.frame != frame {
+            m.frame = frame;
+            m.refused.clear();
+            m.take_faults(&mut retired);
         }
-    }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
+        for &address in addresses {
+            m.name(address, &mut retired);
+        }
+        // A title address in two constants (low dword, then bits 32 to 39), or
+        // in one in 256-byte units. A constant that only looks like one names
+        // memory nothing reads; one that is not the title's memory is refused.
+        for (i, &c) in constants.iter().enumerate() {
+            if let Some(&high) = constants.get(i + 1)
+                && (1..=0xFF).contains(&high)
+                && c >= 0x1_0000
+            {
+                m.name(u64::from(c) | u64::from(high) << 32, &mut retired);
             }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+            if c >= 0x0100_0000 {
+                m.name(u64::from(c) << 8, &mut retired);
+            }
+        }
+        let key = std::ptr::from_ref(heap) as usize;
+        if !m.heaps.contains_key(&key) {
+            // Held for the heap's life: not given back with a list's slots.
+            let base = heap.dynamic(COPIES + 1)?;
+            heap.null_raw_uav_at(base);
+            m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        }
+        let (handed, copies) = (m.handed, &m.copies);
+        let run = m.heaps.get_mut(&key)?;
+        if run.handed != handed {
+            // Slots of numbers handed out (or given back) since: the copy that
+            // has the number now, or the null view.
+            run.shown.resize(copies.len(), 0);
+            for (n, c) in copies.iter().enumerate() {
+                let id = c.as_ref().map_or(0, |c| c.id);
+                if run.shown[n] == id {
+                    continue;
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
-            }
-            run.shown[n] = id;
-        }
-        run.handed = handed;
-    }
-    let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
-    // Each copy once per list, whichever list numbered it. The title records
-    // its lists on several threads, so a copy can be numbered by another list
-    // (or by the frame's fault notes) after this list's first dispatch: this
-    // list's shaders reach it through the directory all the same, and a copy
-    // it has not brought up to date, or not declared written, would be read
-    // as it stands and its stores never looked for. Keyed by hand-out (a
-    // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
-    // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
-    // textures' and the others'.
-    //
-    // Not every numbered copy: not one nothing named in the last
-    // [`IDLE_FRAMES`] frames (by a root view, a constant or a fault). Before,
-    // every list with such a shader brought all of them up to date: the 1,023
-    // copies of one run, over 4 GB a list, most of the 31 GB a frame asked of
-    // the refreshes.
-    // shortcut: a shader that reaches a page of an idle copy through a
-    // pointer it read (no root view, no constant, no fault: the page has its
-    // copy) reads it as it stands; the copy is brought up to date again once
-    // something names it.
-    let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
-    let looks = [(0, 2, true), (1, 3, writes)];
-    let now = m.now;
-    for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
-            continue;
-        }
-        let count = |w: usize, bytes: u64| {
-            WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        };
-        if each == 2 {
-            WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
-            let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
-                if each == 2 {
-                    count(W_IDLE, len);
+                match c {
+                    Some(c) => {
+                        let (_, len) = c.span();
+                        let at = c.section.map_or(0, |s| s.0);
+                        heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    }
+                    None => heap.null_raw_uav_at(run.base + 1 + n as u32),
                 }
+                run.shown[n] = id;
+            }
+            run.handed = handed;
+        }
+        let base = run.base;
+        const READ: usize = usize::MAX - 0x6d;
+        let first_read = list.first_use(READ);
+        let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+        let looks = [(0, 2, true), (1, 3, writes)];
+        let now = m.now;
+        for (epoch, each, wanted) in looks {
+            if !wanted || !list.first_use(key(epoch, m.handed)) {
                 continue;
             }
+            let count = |w: usize, bytes: u64| {
+                WHOLE[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WHOLE[w + 1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            };
             if each == 2 {
-                count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
-            } else if c.shadow.uploaded() {
-                // A buffer object the title made for the CPU to write and the
-                // GPU to read: that a program storing by address could reach
-                // its copy through the directory is not a write of it
-                // (counted).
-                crate::bufobj::directory_declared();
-            } else {
-                c.shadow.gpu_writes(list, start, len);
+                WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for c in m.copies.iter().flatten() {
+                if !list.first_use(key(each, c.id)) {
+                    continue;
+                }
+                let (start, len) = c.span();
+                if c.used.get() + IDLE_FRAMES <= now {
+                    if each == 2 {
+                        count(W_IDLE, len);
+                    }
+                    continue;
+                }
+                if each == 2 {
+                    count(W_REFRESHED, len);
+                    c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                } else if c.shadow.uploaded() {
+                    // A buffer object the title made for the CPU to write and the
+                    // GPU to read: that a program storing by address could reach
+                    // its copy through the directory is not a write of it
+                    // (counted).
+                    crate::bufobj::directory_declared();
+                } else {
+                    c.shadow.gpu_writes(list, start, len);
+                }
             }
         }
+        if first_read {
+            list.keep(&m.directory.0);
+            list.keep(&m.faults.0);
+        }
+        Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    })();
+    if !retired.is_empty() {
+        crate::host::retire(retired);
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SWEEP_IDLE_CALM, SWEEP_IDLE_PRESSURE, idle_frames_for};
+
+    #[test]
+    fn idle_threshold_tightens_under_pressure_or_over_budget() {
+        assert_eq!(idle_frames_for(0, false), SWEEP_IDLE_CALM);
+        assert_eq!(idle_frames_for(2, false), SWEEP_IDLE_CALM);
+        assert_eq!(idle_frames_for(3, false), SWEEP_IDLE_PRESSURE);
+        assert_eq!(idle_frames_for(4, false), SWEEP_IDLE_PRESSURE);
+        assert_eq!(idle_frames_for(0, true), SWEEP_IDLE_PRESSURE);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }

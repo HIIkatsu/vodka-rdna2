@@ -630,6 +630,46 @@ const CATEGORIES: usize = 10;
 static TITLE: OnceLock<Title> = OnceLock::new();
 /// The category-scaling target in bytes. Zero uses the automatic target.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Native `(total_pool, categories)` snapshotted once in [`lower_categories`]
+/// so [`rescale_categories`] can react if DXGI budget drops during play.
+static NATIVE_CATEGORIES: OnceLock<(u64, [u64; CATEGORIES])> = OnceLock::new();
+static LAST_CATEGORY_TARGET: AtomicU64 = AtomicU64::new(0);
+const RESCALE_DOWN_STEP: u64 = 64 << 20;
+const RESCALE_UP_STEP: u64 = 128 << 20;
+
+fn should_rescale_categories(last: u64, next: u64) -> bool {
+    if last == 0 {
+        return true;
+    }
+    if next < last {
+        last - next >= RESCALE_DOWN_STEP
+    } else {
+        next - last >= RESCALE_UP_STEP
+    }
+}
+
+fn scaled_category_values(own: u64, native: &[u64; CATEGORIES], target: u64) -> [u64; CATEGORIES] {
+    if target == 0 || own == 0 || target >= own {
+        return *native;
+    }
+    let mut protected = 0u64;
+    for &n in native {
+        if n <= CATEGORY_FLOOR {
+            protected += n;
+        }
+    }
+    let remaining = u128::from(target.saturating_sub(protected));
+    let base = u128::from(own.saturating_sub(protected).max(1));
+    let mut out = *native;
+    for (dst, &n) in out.iter_mut().zip(native) {
+        if n <= CATEGORY_FLOOR {
+            continue;
+        }
+        let share = (u128::from(n) * remaining / base) as u64;
+        *dst = (share & !0xFFFF).max(CATEGORY_FLOOR);
+    }
+    out
+}
 
 pub(crate) fn requested_budget_mb() -> u64 {
     ASKED.load(Relaxed) >> 20
@@ -765,13 +805,24 @@ fn lower_categories() {
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
     let asked = auto_category_target(requested, process, physical, nvidia_wine);
+    let t = title();
+    // SAFETY: init is paused and the title's native pool counter and ten
+    // category budgets are live. Snapshot even if `asked == 0` so a later
+    // `rescale_categories()` can react once DXGI reports a budget.
+    let (own, native) = unsafe {
+        let own = (t.budget as *const u64).read_volatile();
+        let mut native = [0u64; CATEGORIES];
+        for (i, slot) in native.iter_mut().enumerate() {
+            *slot = ((t.categories + i * 8) as *const u64).read_volatile();
+        }
+        (own, native)
+    };
+    let _ = NATIVE_CATEGORIES.set((own, native));
     if asked == 0 {
         return;
     }
-    let t = title();
-    // SAFETY: init is paused and the title's native pool counter is live.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
     if asked >= own {
+        LAST_CATEGORY_TARGET.store(own, Relaxed);
         if requested > own {
             tracing::warn!(
                 asked_mb = asked >> 20,
@@ -790,6 +841,7 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    LAST_CATEGORY_TARGET.store(asked, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -798,6 +850,42 @@ fn lower_categories() {
         source,
         mb(0),
         mb(1)
+    );
+}
+
+/// Dynamically updates category budgets from the snapshotted native values when
+/// DXGI `process_budget` shifts during gameplay (1 Hz sweep, only when no
+/// explicit `--stream-budget` was set). Uses 64 MiB down / 128 MiB up hysteresis.
+pub(crate) fn rescale_categories() {
+    if (ASKED.load(Relaxed) & !0xFFFF) != 0 || ARENA.arena().1 == 0 {
+        return;
+    }
+    let Some(&(own, native)) = NATIVE_CATEGORIES.get() else { return };
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
+    if physical == 0 || (physical >= (10 << 30) && !nvidia_wine) {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
+    let target = auto_category_target(0, f.budget, physical, nvidia_wine);
+    let effective = if target == 0 { own } else { target.min(own) };
+    let last = LAST_CATEGORY_TARGET.load(Relaxed);
+    if !should_rescale_categories(last, effective) {
+        return;
+    }
+    let scaled = scaled_category_values(own, &native, effective);
+    let t = title();
+    for (i, &val) in scaled.iter().enumerate() {
+        // SAFETY: aligned 64-bit category budgets remain live while the arena
+        // is open; volatile aligned writes avoid torn reads without locking.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(val) };
+    }
+    LAST_CATEGORY_TARGET.store(effective, Relaxed);
+    tracing::debug!(
+        prev_mb = last >> 20,
+        target_mb = effective >> 20,
+        budget_mb = f.budget >> 20,
+        "streamed memory: rescaled category budgets for updated card budget"
     );
 }
 

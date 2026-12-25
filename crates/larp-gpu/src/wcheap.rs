@@ -924,7 +924,9 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
-        crate::regions::untake(memory);
+        if let Some((start, end)) = crate::regions::untake_range(memory) {
+            crate::rt::slots_released(start, end - start);
+        }
         crate::shadow::let_go_taken(memory as u64);
         if registry_on() {
             registry().remove(&memory);
@@ -934,7 +936,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if cpu_kind > 1 {
         return;
     }
-    if crate::regions::untake(memory) {
+    if let Some((start, end)) = crate::regions::untake_range(memory) {
+        crate::rt::slots_released(start, end - start);
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
@@ -977,7 +980,9 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         }
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
-        crate::regions::untake(start);
+        if let Some((from, end)) = crate::regions::untake_range(start) {
+            crate::rt::slots_released(from, end - from);
+        }
         crate::shadow::let_go_taken(start as u64);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(

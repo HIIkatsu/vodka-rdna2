@@ -35,6 +35,12 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
 const IDLE_MS: u64 = 5_000;
+const PRESSURE_MAX_IDLE_ARENAS: usize = 1;
+const PRESSURE_IDLE_MS: u64 = 1_000;
+
+fn trim_limits(tight: bool) -> (usize, u64) {
+    if tight { (PRESSURE_MAX_IDLE_ARENAS, PRESSURE_IDLE_MS) } else { (MAX_IDLE_ARENAS, IDLE_MS) }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -83,8 +89,13 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -168,10 +179,16 @@ impl<B> Staging<B> {
         }
     }
 
-    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Takes spare arenas beyond the idle cap or unused for the idle window.
+    /// Tight-budget adapters trim more aggressively (1 spare / 1 s).
     /// Keeps the current arena ready for the next cut. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let (max_idle, idle_ms) = trim_limits(crate::cardmem::tight_budget());
+        self.trim_with(finished, now, max_idle, idle_ms)
+    }
+
+    fn trim_with(&mut self, finished: u64, now: u64, max_idle: usize, idle_ms: u64) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -182,7 +199,7 @@ impl<B> Staging<B> {
                 continue;
             };
             if arena.usage.reusable(finished) {
-                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                if arena.usage.expired_after(finished, now, idle_ms) || idle >= max_idle {
                     released.push(slot.take().unwrap().buffer);
                 } else {
                     idle += 1;
@@ -192,7 +209,7 @@ impl<B> Staging<B> {
         while self.arenas.last().is_some_and(Option::is_none) {
             self.arenas.pop();
         }
-        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+        if self.arenas.is_empty() && self.arenas.capacity() > max_idle {
             self.arenas.shrink_to_fit();
         }
         released
@@ -393,17 +410,17 @@ mod tests {
         assert_eq!(staging.arenas[0].as_mut().unwrap().append(32), ARENA - 32);
         staging.taken(Some(0), 16);
         assert_eq!(staging.next_arena(16, 12, true), None);
-        assert!(staging.trim(12, 0).is_empty());
+        assert!(staging.trim_with(12, 0, MAX_IDLE_ARENAS, IDLE_MS).is_empty());
         staging.taken(Some(0), 14);
         assert_eq!(staging.next_arena(16, 15, true), None);
-        assert!(staging.trim(15, IDLE_MS).is_empty());
+        assert!(staging.trim_with(15, IDLE_MS, MAX_IDLE_ARENAS, IDLE_MS).is_empty());
         assert_eq!(staging.arenas[0].as_ref().unwrap().used, ARENA);
         assert_eq!(staging.next_arena(16, 16, true), Some(0));
         let a = staging.arenas[0].as_mut().unwrap();
         assert_eq!(a.append(16), 0);
         staging.taken(Some(0), 17);
-        assert!(staging.trim(17, IDLE_MS).is_empty());
-        assert_eq!(staging.trim(17, 2 * IDLE_MS), [0]);
+        assert!(staging.trim_with(17, IDLE_MS, MAX_IDLE_ARENAS, IDLE_MS).is_empty());
+        assert_eq!(staging.trim_with(17, 2 * IDLE_MS, MAX_IDLE_ARENAS, IDLE_MS), [0]);
     }
 
     #[test]
@@ -491,10 +508,33 @@ mod tests {
             name: "test upload",
             made: |_, _| {},
         };
-        let released = staging.trim(10, IDLE_MS + 1);
+        let released = staging.trim_with(10, IDLE_MS + 1, MAX_IDLE_ARENAS, IDLE_MS);
         assert_eq!(released, vec![4, 9, 10]);
         assert_eq!(staging.arenas.len(), 9);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+    }
+
+    #[test]
+    fn tight_budget_trim_keeps_one_idle_arena_for_one_second() {
+        let make_arena = |id: usize, idle_since: u64| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting: 0, sent_in: 5, idle_since: Some(idle_since) },
+            })
+        };
+        let mut staging = Staging {
+            arenas: vec![make_arena(1, 0), make_arena(2, 500), make_arena(3, 500)],
+            current: Some(0),
+            name: "tight trim test",
+            made: |_, _| {},
+        };
+        let (max_idle, idle_ms) = trim_limits(true);
+        assert_eq!((max_idle, idle_ms), (1, 1_000));
+        assert_eq!(staging.trim_with(5, 600, max_idle, idle_ms), vec![3]);
+        assert_eq!(staging.trim_with(5, 1_500, max_idle, idle_ms), vec![2]);
+        assert_eq!(staging.arenas.len(), 1);
     }
 }

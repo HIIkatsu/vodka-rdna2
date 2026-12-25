@@ -1281,6 +1281,27 @@ fn try_settle(table: &Mutex<Option<State>>) {
     }
 }
 
+fn upload_idle(used: u64, refs: u32) -> bool {
+    used == 0 || refs <= 1
+}
+
+/// Releases the spare `Pool::Upload` buffer (up to [`UPLOAD`], 32 MiB) when it
+/// holds no cuts or no queued/in-flight copy still references it. Safe from the
+/// 1 Hz host sweep (`try_lock`, retired outside `STATE`).
+pub(crate) fn trim_upload() {
+    let stale = {
+        let Ok(mut g) = STATE.try_lock() else { return };
+        let Some(s) = g.as_mut() else { return };
+        let Some(u) = s.upload.as_ref() else { return };
+        upload_idle(u.used, crate::host::references(&u.buffer))
+            .then(|| s.upload.take().map(|u| u.buffer))
+            .flatten()
+    };
+    if let Some(buffer) = stale {
+        crate::host::retire(buffer);
+    }
+}
+
 /// Take every copy published before the swap, even if maintenance had
 /// to skip a busy piece table. The caller returns empty scratch vectors.
 pub(crate) fn take_into(copies: &mut Vec<crate::host::CopyUp>, holds: &mut Vec<Arc<crate::sparse::Span>>) {

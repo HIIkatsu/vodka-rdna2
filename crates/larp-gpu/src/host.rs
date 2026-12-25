@@ -2283,14 +2283,18 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::memory::sweep();
+    crate::pager::rescale_categories();
     crate::rt::trim_live_tables();
     crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
     let finished = finished();
+    trim_small_lists(finished);
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::pieces::trim_upload();
 }
 
 /// Detach completed leases while the pool is locked. The native allocator
@@ -2300,6 +2304,34 @@ fn completed_leases<'a, L: 'a>(
     finished: u64,
 ) -> Vec<L> {
     entries.filter_map(|(n, lease)| if n <= finished { lease.take() } else { None }).collect()
+}
+
+/// Detach held shadow references from all completed small-list entries so
+/// burst leftovers do not pin VRAM until another burst reuses the entry.
+fn completed_held<'a, H: 'a>(
+    entries: impl Iterator<Item = (u64, &'a mut Vec<H>)>,
+    finished: u64,
+) -> Vec<H> {
+    let mut out = Vec::new();
+    for (n, held) in entries {
+        if n <= finished && !held.is_empty() {
+            out.append(held);
+        }
+    }
+    out
+}
+
+fn trim_small_lists(finished: u64) {
+    for pool_lock in [&SMALL_LISTS, &SMALL_COMPUTE_LISTS] {
+        let (leases, held_done) = {
+            let Ok(mut pool) = pool_lock.try_lock() else { continue };
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let held_done = completed_held(pool.iter_mut().map(|(n, _, _, held)| (*n, held)), finished);
+            (leases, held_done)
+        };
+        drop(leases);
+        drop(held_done);
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -13771,14 +13803,16 @@ impl Host {
         let kind = crate::queues::allocator_kind(compute);
         let is_compute = kind == crate::allocators::COMPUTE;
         let finished = FINISHED.load(Ordering::Acquire);
-        let (leases, kept) = {
+        let (leases, held_done, kept) = {
             let pool_lock = if is_compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
             let mut pool = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let held_done = completed_held(pool.iter_mut().map(|(n, _, _, held)| (*n, held)), finished);
             let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
-            (leases, kept)
+            (leases, held_done, kept)
         };
         drop(leases);
+        drop(held_done);
         let list = match kept {
             Some((_, _, list, held)) => {
                 drop(held);

@@ -1413,6 +1413,12 @@ mod tests {
     }
 
     #[test]
+    fn a_tight_regular_slab_is_committed_apart_from_fixed_tile_heaps() {
+        assert_eq!(slab_kind(TIGHT_RT_SLAB, false, true), None);
+        assert_eq!(slab_kind(TIGHT_RT_SLAB, false, false), Some(Kind::Card));
+    }
+
+    #[test]
     fn other_pools_and_sizes_are_unchanged() {
         for size in [1 << 20, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
             assert_eq!(slab_kind(size, false, true), Some(Kind::Card));
@@ -1637,10 +1643,16 @@ pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
     slab_kind(size, own, enabled)
 }
 
+/// Size of a regular ray-tracing slab on a tight-budget (<10 GiB) card.
+/// Committed individually so a lone 256 B lease cannot pin a sibling half of a
+/// 4 MiB [`Kind::CardTilesFixed`] heap alongside 64 KiB block tiles and
+/// positions pool chunks.
+pub(crate) const TIGHT_RT_SLAB: u64 = 2 << 20;
+
 fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
     if !enabled {
         Some(Kind::Card)
-    } else if own {
+    } else if own || size == TIGHT_RT_SLAB {
         None
     } else if size == FIXED_TILE_HEAP {
         Some(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, size))
