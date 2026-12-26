@@ -155,6 +155,7 @@ pub(super) fn prepare_command_for_gpu(
             warp,
             display: None,
             nvidia_arch,
+            amd_arch: || None,
         },
     )
 }
@@ -199,6 +200,10 @@ pub(super) fn build(
                 let hw = crate::hardware::detect();
                 (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
             },
+            amd_arch: || {
+                let hw = crate::hardware::detect();
+                (hw.vendor_id == Some(0x1002)).then_some(hw.arch)
+            },
         },
     )
 }
@@ -207,6 +212,7 @@ struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
     nvidia_arch: fn() -> Option<String>,
+    amd_arch: fn() -> Option<String>,
 }
 
 // Windows normally inherits unmanaged variables without copying them
@@ -214,6 +220,24 @@ struct LaunchAdapter<'a> {
 // Explicit child settings take precedence on either platform.
 fn audio_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
     for (key, value) in [("LARP_AUDIO_BUFFER_MS", "150"), ("LARP_AUDIO_MMCSS", "1")] {
+        let configured = child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key));
+        if !configured && !inherited(key) {
+            child.env(key, value);
+        }
+    }
+}
+
+const RDNA2_DEFAULTS: &[(&str, &str)] = &[
+    ("LARP_ALIAS_TILED", "1"),
+    ("LARP_PRESENT_MAX_INFLIGHT", "2"),
+    ("LARP_RT_SCOPED_BARRIERS", "1"),
+    ("LARP_COPY_SLAB_BUDGET", "1"),
+    ("LARP_RESIDENCY_IDLE_LOW", "1"),
+    ("LARP_ARENA_KEEP", "512"),
+];
+
+fn rdna2_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
+    for &(key, value) in RDNA2_DEFAULTS {
         let configured = child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key));
         if !configured && !inherited(key) {
             child.env(key, value);
@@ -251,6 +275,7 @@ fn build_for_adapter(
         warp,
         display,
         nvidia_arch,
+        amd_arch,
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -543,6 +568,11 @@ fn build_for_adapter(
             ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
         });
     }
+    if kind == Kind::Play && amd_arch().as_deref() == Some("rdna2") {
+        rdna2_defaults(&mut child, |key| {
+            ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
+        });
+    }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
@@ -637,5 +667,93 @@ mod sdl_switch_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod rdna2_defaults_tests {
+    use super::*;
+
+    fn test_config(temp: &tempfile::TempDir, root: &Path) -> Config {
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn build_with_amd(config: &Config, root: &Path, kind: Kind, amd_arch: fn() -> Option<String>) -> Command {
+        build_for_adapter(
+            &LaunchContext,
+            config,
+            root,
+            kind,
+            true,
+            LaunchAdapter {
+                warp: None,
+                display: None,
+                nvidia_arch: || None,
+                amd_arch,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn rdna2_defaults_apply_only_on_rdna2_play() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let config = test_config(&temp, &root);
+
+        let play_rdna2 = build_with_amd(&config, &root, Kind::Play, || Some("rdna2".into()));
+        let envs: std::collections::BTreeMap<_, _> = play_rdna2.get_envs().collect();
+        for &(key, value) in RDNA2_DEFAULTS {
+            assert_eq!(envs.get(OsStr::new(key)).copied().flatten(), Some(OsStr::new(value)), "missing {key}");
+        }
+
+        let shaders_rdna2 = build_with_amd(&config, &root, Kind::Shaders, || Some("rdna2".into()));
+        for &(key, _) in RDNA2_DEFAULTS {
+            assert!(
+                !shaders_rdna2.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)),
+                "{key} must not be set for Shaders"
+            );
+        }
+
+        for arch in [
+            (|| Some("rdna3".into())) as fn() -> Option<String>,
+            || None,
+        ] {
+            let child = build_with_amd(&config, &root, Kind::Play, arch);
+            for &(key, _) in RDNA2_DEFAULTS {
+                assert!(
+                    !child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)),
+                    "{key} must not be set on non-rdna2"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rdna2_defaults_respect_explicit_and_inherited_overrides() {
+        use std::ffi::OsStr;
+        let mut child = Command::new("fixture");
+        child.env("LARP_ALIAS_TILED", "0");
+        rdna2_defaults(&mut child, |key| key.eq_ignore_ascii_case("LARP_ARENA_KEEP"));
+        let envs: std::collections::BTreeMap<_, _> = child.get_envs().collect();
+        assert_eq!(envs[OsStr::new("LARP_ALIAS_TILED")], Some(OsStr::new("0")));
+        assert!(!envs.contains_key(OsStr::new("LARP_ARENA_KEEP")));
+        assert_eq!(envs[OsStr::new("LARP_PRESENT_MAX_INFLIGHT")], Some(OsStr::new("2")));
+        assert_eq!(envs[OsStr::new("LARP_RT_SCOPED_BARRIERS")], Some(OsStr::new("1")));
+        assert_eq!(envs[OsStr::new("LARP_COPY_SLAB_BUDGET")], Some(OsStr::new("1")));
+        assert_eq!(envs[OsStr::new("LARP_RESIDENCY_IDLE_LOW")], Some(OsStr::new("1")));
     }
 }

@@ -36,7 +36,7 @@ fn trace_lens() -> bool {
 /// the actual lens so a zoom, including its easing, keeps the same ratio.
 /// The frame copy at 0x53afaa0 accepts 1..=130 vertical degrees.
 fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
-    if !(70.0..=120.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
+    if !(70.0..=140.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
         return None;
     }
     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
@@ -312,7 +312,7 @@ mod tests {
 
     #[test]
     fn horizontal_reference_and_relative_zoom_are_preserved() {
-        for degrees in 70..=120 {
+        for degrees in 70..=140 {
             let requested = degrees as f32;
             let normal = adjusted(54.0, requested).unwrap();
             let zoom = adjusted(27.0, requested).unwrap();
@@ -343,10 +343,10 @@ mod tests {
         for native in [0.0, -1.0, 131.0, f32::NAN, f32::INFINITY] {
             assert_eq!(adjusted(native, 90.0), None);
         }
-        for target in [0.0, 69.0, 121.0, f32::NAN, f32::INFINITY] {
+        for target in [0.0, 69.0, 141.0, f32::NAN, f32::INFINITY] {
             assert_eq!(adjusted(54.0, target), None);
         }
-        assert_eq!(adjusted(130.0, 120.0), None);
+        assert_eq!(adjusted(130.0, 140.0), None);
         assert!(supported(BUILD));
         assert!(!supported("unknown"));
         assert!(!supported(&BUILD[..8]));

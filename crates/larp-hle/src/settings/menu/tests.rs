@@ -1191,19 +1191,19 @@ fn mouse_uses_the_displayed_rows_and_drags_outside_until_release_or_focus_loss()
     assert!(mouse::handle(&mut s, down, slider, now));
     assert_eq!(s.menu.selected(), Some(item));
     assert!(mouse::handle(&mut s, Pointer { down: true, ..moved }, Point::new(2000.0, -10.0), now));
-    assert_eq!(first_person_fov(), Some(120.0));
+    assert_eq!(first_person_fov(), Some(140.0));
     assert_eq!(s.file.text(), text);
     assert!(mouse::handle(&mut s, Pointer { released: true, ..moved }, Point::new(2000.0, -10.0), now));
     assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "120"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "140"));
 
     // Saving through a file as its own parent fails. Roll back the preview.
     s.path = path.join("settings.ini");
     assert!(mouse::handle(&mut s, down, slider, now));
-    assert_ne!(first_person_fov(), Some(120.0));
+    assert_ne!(first_person_fov(), Some(140.0));
     assert!(mouse::poll(&mut s, None, now));
     assert!(s.menu.drag.is_none() && s.menu.status.as_ref().unwrap().problem);
-    assert_eq!(first_person_fov(), Some(120.0));
+    assert_eq!(first_person_fov(), Some(140.0));
     s.path = path.clone();
     assert!(act(&mut s, Action::Reset, now));
     assert_eq!(first_person_fov(), None);
