@@ -234,6 +234,28 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Match a requested FSR provider version (e.g. `"3.1.6"` or `"3.1"`) against
+/// the runtime's [`ffx::versions`] list: exact match first, then dot-bounded
+/// prefix match so `"3.1"` matches `"3.1.6"` without matching `"3.10.0"`.
+fn match_version_id<'a>(versions: &'a [(u64, String)], wanted: &str) -> Option<(u64, &'a str)> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    versions
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(wanted))
+        .or_else(|| {
+            versions.iter().find(|(_, name)| {
+                name.len() >= wanted.len()
+                    && name.is_char_boundary(wanted.len())
+                    && name[..wanted.len()].eq_ignore_ascii_case(wanted)
+                    && name[wanted.len()..].starts_with('.')
+            })
+        })
+        .map(|(id, name)| (*id, name.as_str()))
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -259,7 +281,40 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
+    let mut override_desc = match std::env::var("LARP_FSR_VERSION").ok().as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(wanted) => {
+            let available = ffx::versions(ffx::CREATE_UPSCALE);
+            match match_version_id(&available, wanted) {
+                Some((id, name)) => {
+                    tracing::info!(
+                        wanted,
+                        version = name,
+                        id,
+                        "FSR: overriding upscaler provider version (LARP_FSR_VERSION)"
+                    );
+                    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id })
+                }
+                None => {
+                    let names: Vec<&str> = available.iter().map(|(_, n)| n.as_str()).collect();
+                    tracing::warn!(
+                        wanted,
+                        available = ?names,
+                        "FSR: LARP_FSR_VERSION did not match any available provider; keeping default"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    if let Some(ov) = override_desc.as_mut() {
+        if version.is_some() {
+            version_desc.header.next = &mut ov.header;
+            backend.header.next = &mut version_desc.header;
+        } else {
+            backend.header.next = &mut ov.header;
+        }
+    } else if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
@@ -595,6 +650,24 @@ mod dispatch_tests {
         let dispatch = source.find("(api.dispatch)(handle").expect("no dispatch");
         assert!(mark < dispatch);
         assert!(source[..mark].contains("list.flush_pending_barriers()"));
+    }
+
+    #[test]
+    fn match_version_id_prefers_exact_then_dot_bounded_prefix() {
+        let available = vec![
+            (100, "4.1.2".to_owned()),
+            (200, "3.10.0".to_owned()),
+            (300, "3.1.6".to_owned()),
+            (400, "2.3.4".to_owned()),
+        ];
+        assert_eq!(match_version_id(&available, "3.1.6"), Some((300, "3.1.6")));
+        assert_eq!(match_version_id(&available, " 3.1 "), Some((300, "3.1.6")));
+        assert_eq!(match_version_id(&available, "3.10"), Some((200, "3.10.0")));
+        assert_eq!(match_version_id(&available, "2"), Some((400, "2.3.4")));
+        assert_eq!(match_version_id(&available, "4.2"), None);
+        assert_eq!(match_version_id(&available, ""), None);
+        assert_eq!(std::mem::size_of::<ffx::OverrideVersion>(), 24);
+        assert_eq!(std::mem::offset_of!(ffx::OverrideVersion, version_id), 16);
     }
 
     #[test]

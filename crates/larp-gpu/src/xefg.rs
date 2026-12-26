@@ -699,8 +699,25 @@ fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
     slept.replace(id) != Some(id)
 }
 
+/// Opt-in flag for calling `xellSleep` (`LARP_XELL_SLEEP=1|on|true`).
+/// Defaults to `false` because on AMD GPUs `libxell.dll`'s sleep can enter a
+/// 120-132 ms feedback-loop stutter collapse after transient hitches or frame
+/// caps (ported from Tequila v3.1.1), while `xellSetSleepMode` and all 6 XeLL
+/// markers remain active for XeSS frame generation.
+fn xell_sleep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_XELL_SLEEP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
 fn sleep(api: &Api, r: &mut Running) {
+    if !xell_sleep_enabled() {
+        return;
+    }
     if claim_sleep(&mut r.slept, r.id) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.

@@ -109,6 +109,21 @@ pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bo
     priority(device, heap, name, heap_class(active), first);
 }
 
+/// The card's copy of the title's graphics heap (`FedHeap`, ~174 MiB):
+/// every frame's shaders read it, but at default priority WDDM can move it to
+/// system RAM when a nearly full 8 GB card allocates a new HIGH heap.
+/// Ported from vodka-continued `d4c75bad` / Darner PR #1180 by Baphomet (GPL-3.0-or-later).
+/// `LARP_RESIDENCY_TITLE_HEAP=0` leaves it at default priority.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let on = title_heap_wanted(priority_enabled(), crate::enabled_by_default("LARP_RESIDENCY_TITLE_HEAP"));
+    priority(device, heap, "TitleHeap", on.then_some(D3D12_RESIDENCY_PRIORITY_HIGH), &FIRST);
+}
+
+fn title_heap_wanted(all: bool, own: bool) -> bool {
+    all && own
+}
+
 fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
     budget.is_some_and(|b| b != 0) && !sharing()
 }
@@ -430,5 +445,13 @@ mod tests {
         assert_eq!(timing[T_GATE_US].load(Ordering::Relaxed), 5200);
         assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
         assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
+    }
+
+    #[test]
+    fn title_heap_priority_requires_both_switches() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, true));
+        assert!(!title_heap_wanted(false, false));
     }
 }

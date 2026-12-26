@@ -885,6 +885,8 @@ enum KillsGoOn {
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
+    /// Enable on AMD including RDNA 2 (RX 6000), while still excluding the five reported hangs.
+    Rdna2Exclusions,
     /// `0`, `off`, `none`, `false`, `no`.
     None,
     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
@@ -950,6 +952,9 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     }
     if word == "rdna-exclusions" {
         return (KillsGoOn::RdnaExclusions, Vec::new());
+    }
+    if word == "rdna2-exclusions" {
+        return (KillsGoOn::Rdna2Exclusions, Vec::new());
     }
     if KILLS_GO_ON_NONE.contains(&word.as_str()) {
         return (KillsGoOn::None, Vec::new());
@@ -1018,6 +1023,7 @@ impl KillsGoOn {
         match self {
             KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
+            KillsGoOn::Rdna2Exclusions => !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
@@ -1038,6 +1044,7 @@ impl KillsGoOn {
                 format!("all-but:{list}")
             }),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
+            KillsGoOn::Rdna2Exclusions => Some("rdna2-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
             KillsGoOn::Named(named) => {
@@ -2265,6 +2272,24 @@ mod kills_go_on_tests {
         assert_eq!(kills_go_on_key_of(false, &policy, true, true), None);
         assert_eq!(kills_go_on_key_of(true, &policy, false, true), None);
         assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
+    }
+
+    #[test]
+    fn rdna2_exclusions_enables_on_rdna2_except_the_five_hang_hashes() {
+        let (policy, unread) = read_kills_go_on(Some(" RDNA2-exclusions "));
+        assert!(unread.is_empty());
+        assert_eq!(policy, KillsGoOn::Rdna2Exclusions);
+        for hash in super::RDNA_DISCARD_PROGRAMS {
+            assert!(!kills_go_on_takes(&policy, true, false, hash));
+            assert!(!kills_go_on_takes(&policy, true, true, hash));
+        }
+        let other = A + 1;
+        assert!(kills_go_on_takes(&policy, true, false, other));
+        assert!(kills_go_on_takes(&policy, true, true, other));
+        assert!(!kills_go_on_takes(&policy, false, false, other));
+        assert_eq!(kills_go_on_key_of(true, &policy, true, false).as_deref(), Some("rdna2-exclusions"));
+        assert_eq!(kills_go_on_key_of(false, &policy, true, false), None);
+        assert_eq!(kills_go_on_key_of(true, &policy, false, false), None);
     }
 
     /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
