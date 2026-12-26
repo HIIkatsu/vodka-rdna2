@@ -1,0 +1,976 @@
+From b496ede5cbfafe2bbf1209057bc4bf07d9f52810 Mon Sep 17 00:00:00 2001
+From: HIIkatsu <HIIkatsu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:55:49 +0300
+Subject: [PATCH 6/7] feat(rt): Wave 2 - split mixed BLAS-to-TLAS batches and
+ LARP_RT_SPAN_CACHE (PR #10)
+
+---
+ crates/larp-gpu/src/pipeline/manifest.rs |   4 +
+ crates/larp-gpu/src/rt.rs                | 763 +++++++++++++++++++++--
+ crates/larp-gpu/src/shadow.rs            |  10 +
+ 3 files changed, 720 insertions(+), 57 deletions(-)
+
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index a70543d..d860a6e 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -102,6 +102,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     // Structure build diagnostics and ordering (#1568, #4910).
+     "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG",
+     "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
++    "LARP_RT_LARGE_BLOCKS", "LARP_RT_REHYDRATE_FAST_BUILD",
++    "LARP_RT_PARALLEL_SIZING", "LARP_RT_SPAN_CACHE",
+     "LARP_INDIRECT_ADAPTIVE_SPLIT",
+     "LARP_CLAMP_HOIST",
+     "LARP_BIND_UNIFIED",
+@@ -1564,6 +1566,8 @@ mod tests {
+         for key in [
+             "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
+             "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
++            "LARP_RT_LARGE_BLOCKS", "LARP_RT_REHYDRATE_FAST_BUILD",
++            "LARP_RT_PARALLEL_SIZING", "LARP_RT_SPAN_CACHE",
+         ] {
+             assert!(!affects_blobs(OsStr::new(key)));
+             for value in ["0", "1", "256"] {
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9e2023c..b5d5e93 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -143,6 +143,28 @@ fn pool_chunk(tight: bool) -> u64 {
+ /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
+ /// (where the title's allocators put a structure in a block was not read).
+ const BLOCK_CHUNK: u64 = 64 << 10;
++/// Larger chunk on GPUs with >= [`LARGE_CARD_FOR_BLOCKS`] VRAM to cut
++/// `UpdateTileMappings` churn inside structure blocks.
++const LARGE_BLOCK_CHUNK: u64 = 256 << 10;
++const LARGE_CARD_FOR_BLOCKS: u64 = 10 << 30;
++
++fn parse_rt_large_blocks(raw: Option<&str>) -> bool {
++    matches!(
++        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
++        Some("1" | "on" | "true" | "yes")
++    )
++}
++
++/// Opt-in: whether GPUs with >= 10 GiB VRAM use 256 KiB reserved structure block
++/// chunks (`LARP_RT_LARGE_BLOCKS`, default off; `1`/`on`/`true`/`yes` opts in).
++fn rt_large_blocks_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| parse_rt_large_blocks(std::env::var("LARP_RT_LARGE_BLOCKS").ok().as_deref()))
++}
++
++fn block_chunk_for(dedicated: u64) -> u64 {
++    if dedicated >= LARGE_CARD_FOR_BLOCKS { LARGE_BLOCK_CHUNK } else { BLOCK_CHUNK }
++}
+ 
+ /// The root UAV `u<SLOT_POOL> space1` of a replacement that declares positions: the pool
+ /// ([`Range`]), read only.
+@@ -1911,7 +1933,8 @@ mod generation_tests {
+             access.recheck_scratch(dest, gpu, range, 1024)?;
+             Some(v.record_on(1024, true, 3))
+         };
+-        assert!(super::title_scratch(0, &[], 256, true).is_err());
++        let mut shadows = super::ShadowCache::new(false);
++        assert!(super::title_scratch(&mut shadows, 0, &[], 256, true).is_err());
+         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
+         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
+         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
+@@ -3575,7 +3598,14 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
+     let mut aside = Vec::new();
+     loop {
+         let sparse = match backing {
+-            Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
++            Backing::Block => {
++                let chunk = if rt_large_blocks_enabled() {
++                    block_chunk_for(host().map_or(0, |h| h.adapter_memory()))
++                } else {
++                    BLOCK_CHUNK
++                };
++                Sparse::new(size, chunk, STATE, Class::Structures)
++            }
+             Backing::Slab { .. } => None,
+         };
+         let made = match sparse {
+@@ -4314,6 +4344,196 @@ struct Job {
+     decode_counts: decode_stats::Decodes,
+ }
+ 
++/// Minimum batch size before `built()` and `rehydrated()` fan prebuild sizing
++/// out to `shadow::wide_for_each`.
++const PARALLEL_SIZE_MIN: usize = 16;
++
++fn parse_rt_parallel_sizing(raw: Option<&str>) -> bool {
++    matches!(
++        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
++        Some("1" | "on" | "true" | "yes")
++    )
++}
++
++/// Opt-in: whether `built()` and `rehydrated()` parallelize `size_job` across
++/// `shadow::wide_for_each` for batches of at least [`PARALLEL_SIZE_MIN`] descriptions
++/// (`LARP_RT_PARALLEL_SIZING`, default off; `1`/`on`/`true`/`yes` enables).
++fn rt_parallel_sizing_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| parse_rt_parallel_sizing(std::env::var("LARP_RT_PARALLEL_SIZING").ok().as_deref()))
++}
++
++fn parse_rt_span_cache(raw: Option<&str>) -> bool {
++    rt_default_on(raw)
++}
++
++/// Whether `built()` and `rehydrated()` use the per-call 4-entry [`ShadowCache`] backed by
++/// `shadow::find_with_span` (`LARP_RT_SPAN_CACHE`, default on; `0`/`off`/`false`/`no` disables
++/// and calls `shadow::find` directly).
++fn rt_span_cache_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| parse_rt_span_cache(std::env::var("LARP_RT_SPAN_CACHE").ok().as_deref()))
++}
++
++/// Small 4-entry ring cache of resolved address spans keyed by a table epoch.
++struct SpanCache<T> {
++    seq: u64,
++    entries: [Option<(T, u64, u64, u64)>; 4],
++    next: usize,
++}
++
++impl<T> Default for SpanCache<T> {
++    fn default() -> Self {
++        Self { seq: 0, entries: [None, None, None, None], next: 0 }
++    }
++}
++
++impl<T: Clone> SpanCache<T> {
++    /// Looks up `[at, at + len.max(1))` in the cached spans for `seq`, falling back to `lookup`
++    /// on a miss or when `seq` advances (which clears all entries). Exact-only 1-byte sentinels
++    /// (`until <= from.saturating_add(1)`) are not cached so they cannot evict real buffer spans.
++    fn get_with(
++        &mut self,
++        seq: u64,
++        at: u64,
++        len: u64,
++        lookup: impl FnOnce(u64, u64) -> Option<(T, u64, u64, u64)>,
++    ) -> Option<T> {
++        if seq != self.seq {
++            self.entries = [None, None, None, None];
++            self.seq = seq;
++        }
++        let end = at.checked_add(len.max(1))?;
++        for entry in self.entries.iter().flatten() {
++            if entry.1 <= at && at < entry.2 && end <= entry.3 {
++                return Some(entry.0.clone());
++            }
++        }
++        let (value, from, until, span_end) = lookup(at, len)?;
++        if until > from.saturating_add(1) {
++            self.entries[self.next] = Some((value.clone(), from, until, span_end));
++            self.next = (self.next + 1) & 3;
++        }
++        Some(value)
++    }
++}
++
++/// Per-call cache of [`crate::shadow::Shadow`] spans invalidated whenever
++/// [`crate::shadow::opened`] advances.
++struct ShadowCache {
++    enabled: bool,
++    spans: SpanCache<Arc<crate::shadow::Shadow>>,
++}
++
++impl ShadowCache {
++    fn new(enabled: bool) -> Self {
++        Self { enabled, spans: SpanCache::default() }
++    }
++
++    fn for_call() -> Self {
++        Self::new(rt_span_cache_enabled())
++    }
++
++    #[inline]
++    fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
++        if !self.enabled {
++            return crate::shadow::find(at, len);
++        }
++        self.spans.get_with(crate::shadow::opened(), at, len, crate::shadow::find_with_span)
++    }
++}
++
++fn can_batch_built_dests(dests: &[u64]) -> bool {
++    if dests.len() < PARALLEL_SIZE_MIN {
++        return false;
++    }
++    let mut seen = crate::host::FastSet::with_capacity_and_hasher(dests.len(), Default::default());
++    for &dest in dests {
++        if dest != 0 && !seen.insert(dest) {
++            return false;
++        }
++    }
++    true
++}
++
++fn size_items_parallel_with<T: Send + 'static>(
++    enabled: bool,
++    items: &mut Vec<T>,
++    work_fn: impl Fn(&mut T) + Send + Sync + 'static,
++) {
++    if enabled && items.len() >= PARALLEL_SIZE_MIN {
++        let total = items.len();
++        let chunk_size = (total / 5).max(4);
++        let n_chunks = total.div_ceil(chunk_size);
++        let mut head = std::mem::take(items);
++        let mut work: Vec<(usize, Vec<T>)> = Vec::with_capacity(n_chunks);
++        for slot in (1..n_chunks).rev() {
++            let start = slot * chunk_size;
++            work.push((slot, head.split_off(start)));
++        }
++        work.push((0, head));
++        let slots: Arc<Vec<std::sync::Mutex<Option<Vec<T>>>>> =
++            Arc::new((0..n_chunks).map(|_| std::sync::Mutex::new(None)).collect());
++        let slots_out = slots.clone();
++        let work_fn = Arc::new(work_fn);
++        crate::shadow::wide_for_each(work, move |(slot, mut chunk)| {
++            let _z = larp_tracy::zone!("rt built: size_job");
++            for item in &mut chunk {
++                work_fn(item);
++            }
++            *slots_out[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(chunk);
++        });
++        if let Some(first) = slots[0].lock().unwrap_or_else(|e| e.into_inner()).take() {
++            *items = first;
++        }
++        for slot in &slots[1..] {
++            if let Some(chunk) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
++                items.extend(chunk);
++            }
++        }
++    } else {
++        let _z = larp_tracy::zone!("rt built: size_job");
++        for item in items.iter_mut() {
++            work_fn(item);
++        }
++    }
++}
++
++#[cfg(test)]
++fn size_items_parallel<T: Send + 'static>(
++    items: &mut Vec<T>,
++    work_fn: impl Fn(&mut T) + Send + Sync + 'static,
++) {
++    size_items_parallel_with(true, items, work_fn);
++}
++
++fn size_jobs(ready: &'static Ready, parsed: &mut Vec<(usize, Job)>) {
++    size_items_parallel_with(rt_parallel_sizing_enabled(), parsed, move |(_, job)| size_job(ready, job));
++}
++
++/// Opt-in: build rehydrated BLASes with `PREFER_FAST_BUILD` instead of `PREFER_FAST_TRACE`
++/// when `LARP_RT_REHYDRATE_FAST_BUILD=1/on/true/yes` (default off).
++fn parse_rehydrate_fast_build(raw: Option<&str>) -> bool {
++    matches!(
++        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
++        Some("1" | "on" | "true" | "yes")
++    )
++}
++
++fn rehydrate_fast_build() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| parse_rehydrate_fast_build(std::env::var("LARP_RT_REHYDRATE_FAST_BUILD").ok().as_deref()))
++}
++
++fn apply_rehydrate_fast_build(top: bool, flags: u32) -> u32 {
++    if top {
++        return flags;
++    }
++    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
++    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
++    (flags & !fast_trace) | fast_build
++}
++
+ /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
+ /// the title's asks for compacted sizes (the descriptions' post-build information) are
+ /// answered from the host structures.
+@@ -4339,46 +4559,104 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     let scratches: smallvec::SmallVec<[u64; 16]> =
+         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+     let ordered_scratches = ordered_scratch_addresses(&scratches);
++    let mut shadows = ShadowCache::for_call();
+     let mut jobs = Vec::new();
+-    for i in 0..count {
+-        let d = descs as u64 + i * 80;
+-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+-        let posts = post_asks(d);
+-        if let Some(mut job) = job(dest, d + 8) {
+-            job.posts = posts;
+-            size_job(ready, &mut job);
+-            // An update writes where its source stands and needs the source's bytes (D3D12: "the
+-            // memory requirement for the output acceleration structure is the same as in the
+-            // input"), not a full build's: the title updates a compacted structure in the range
+-            // it allocated at the compacted size. An update with no structure to update is made
+-            // a full build ([`record_jobs`]) and needs a full build's.
+-            // In particular a Radeon compaction-flag mismatch promotes the
+-            // refit to a full build. Place an oversized BLAS in a slab now,
+-            // while it is safe to consult the title's allocation table.
+-            let standing = if job.flags & PERFORM_UPDATE != 0 {
+-                let m = map_read();
+-                m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
+-                    let flags = resolved_build_flags(
+-                        job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
+-                    );
+-                    (flags & PERFORM_UPDATE != 0).then_some(s.size)
++    let place_job = |shadows: &mut ShadowCache,
++                     idx: usize,
++                     mut job: Job,
++                     standing: Option<u64>,
++                     jobs: &mut Vec<Job>| {
++        let (need, what) = match standing {
++            Some(size) => (size, "an update"),
++            None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
++            None => (job.info.ResultDataMaxSizeInBytes, "a build"),
++        };
++        let scratch_need = job.scratch_size(standing.is_some());
++        let full_tlas = job.top && ready.rt_host.full_tlas_builds;
++        let Ok(scratch) = title_scratch(shadows, scratches[idx], &ordered_scratches, scratch_need, full_tlas)
++        else { return };
++        let Some(placement) = placed(job.dest, need, job.top, what) else { return };
++        job.placement = placement;
++        job.scratch = scratch;
++        jobs.push(job);
++    };
++    let parallel = rt_parallel_sizing_enabled() && (count as usize) >= PARALLEL_SIZE_MIN;
++    let dests = parallel.then(|| {
++        (0..count).map(|i| read::<u64>(descs as u64 + i * 80).unwrap_or(0)).collect::<Vec<u64>>()
++    });
++    let batch_dests = dests.as_deref().filter(|d| can_batch_built_dests(d));
++    if let Some(batch_dests) = batch_dests {
++        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(batch_dests.len());
++        for (idx, &dest) in batch_dests.iter().enumerate() {
++            if dest == 0 {
++                continue;
++            }
++            let d = descs as u64 + (idx as u64) * 80;
++            let posts = post_asks(d);
++            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
++                job.posts = posts;
++                parsed.push((idx, job));
++            }
++        }
++        size_jobs(ready, &mut parsed);
++        let has_updates = parsed.iter().any(|(_, j)| j.flags & PERFORM_UPDATE != 0);
++        let standings: Vec<Option<u64>> = if has_updates {
++            let m = map_read();
++            parsed
++                .iter()
++                .map(|(_, job)| {
++                    (job.flags & PERFORM_UPDATE != 0)
++                        .then(|| {
++                            m.as_ref().and_then(|m| m.get(&job.dest)).and_then(|s| {
++                                let flags = resolved_build_flags(
++                                    job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
++                                );
++                                (flags & PERFORM_UPDATE != 0).then_some(s.size)
++                            })
++                        })
++                        .flatten()
+                 })
+-            } else {
+-                None
+-            };
+-            let (need, what) = match standing {
+-                Some(size) => (size, "an update"),
+-                None if job.flags & PERFORM_UPDATE != 0 => (job.info.ResultDataMaxSizeInBytes, "a rebuilt structure"),
+-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+-            };
+-            let scratch_need = job.scratch_size(standing.is_some());
+-            let full_tlas = job.top && ready.rt_host.full_tlas_builds;
+-            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
+-            else { continue };
+-            let Some(placement) = placed(dest, need, job.top, what) else { continue };
+-            job.placement = placement;
+-            job.scratch = scratch;
+-            jobs.push(job);
++                .collect()
++        } else {
++            Vec::new()
++        };
++        for (pos, (idx, job)) in parsed.into_iter().enumerate() {
++            let standing = standings.get(pos).copied().flatten();
++            place_job(&mut shadows, idx, job, standing, &mut jobs);
++        }
++    } else {
++        for i in 0..count {
++            let idx = i as usize;
++            let d = descs as u64 + i * 80;
++            let dest = dests.as_deref().map_or_else(|| read::<u64>(d).unwrap_or(0), |ds| ds[idx]);
++            if dest == 0 {
++                continue;
++            }
++            let posts = post_asks(d);
++            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
++                job.posts = posts;
++                size_job(ready, &mut job);
++                // An update writes where its source stands and needs the source's bytes (D3D12: "the
++                // memory requirement for the output acceleration structure is the same as in the
++                // input"), not a full build's: the title updates a compacted structure in the range
++                // it allocated at the compacted size. An update with no structure to update is made
++                // a full build ([`record_jobs`]) and needs a full build's.
++                // In particular a Radeon compaction-flag mismatch promotes the
++                // refit to a full build. Place an oversized BLAS in a slab now,
++                // while it is safe to consult the title's allocation table.
++                let standing = if job.flags & PERFORM_UPDATE != 0 {
++                    let m = map_read();
++                    m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
++                        let flags = resolved_build_flags(
++                            job.flags, Some(s.update_source()), job.top, job.geom_sig, ready.rt_host,
++                        );
++                        (flags & PERFORM_UPDATE != 0).then_some(s.size)
++                    })
++                } else {
++                    None
++                };
++                place_job(&mut shadows, idx, job, standing, &mut jobs);
++            }
+         }
+     }
+     record(list, jobs, false);
+@@ -4417,12 +4695,18 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)>
+ /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
+ /// counted, when missing, unowned or misaligned. A short range is refused
+ /// except for full TLAS builds, which can use private scratch (Ok(None)).
+-fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
++fn title_scratch(
++    shadows: &mut ShadowCache,
++    at: u64,
++    all: &[u64],
++    need: u64,
++    full_tlas: bool,
++) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
+     if at == 0 {
+         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
+         return Err(());
+     }
+-    let Some(copy) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
++    let Some(copy) = shadows.find(at, 1).filter(|c| c.owned()) else {
+         static SAID: std::sync::Once = std::sync::Once::new();
+         SAID.call_once(|| {
+             tracing::warn!(
+@@ -4548,7 +4832,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = cpu;
+-    let mut jobs = Vec::new();
++    let mut shadows = ShadowCache::for_call();
+     // (the description's index, its address, its destination)
+     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+         .filter_map(|i| {
+@@ -4560,17 +4844,46 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+     // resource is loaded (or names one where its memory was not seen taken back).
+     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
+     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+-    for (i, d, dest) in dests {
+-        #[cfg(not(feature = "diagnostics"))]
+-        let _ = i;
+-        if let Some(mut job) = job(dest, d + 8) {
+-            job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
+-            size_job(ready, &mut job);
++    let fast_build = rehydrate_fast_build();
++    let jobs = if !rt_parallel_sizing_enabled() || dests.len() < PARALLEL_SIZE_MIN {
++        let mut jobs = Vec::with_capacity(dests.len());
++        for (i, d, dest) in dests {
++            #[cfg(not(feature = "diagnostics"))]
++            let _ = i;
++            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
++                job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
++                if fast_build {
++                    job.flags = apply_rehydrate_fast_build(job.top, job.flags);
++                }
++                size_job(ready, &mut job);
++                #[cfg(feature = "diagnostics")]
++                leaf_flags(&job, d, cpu as u64, i);
++                jobs.push(job);
++            }
++        }
++        jobs
++    } else {
++        let mut parsed: Vec<(usize, Job)> = Vec::with_capacity(dests.len());
++        for (i, d, dest) in dests {
++            if let Some(mut job) = job(&mut shadows, dest, d + 8) {
++                job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
++                if fast_build {
++                    job.flags = apply_rehydrate_fast_build(job.top, job.flags);
++                }
++                parsed.push((i as usize, job));
++            }
++        }
++        size_jobs(ready, &mut parsed);
++        let mut jobs = Vec::with_capacity(parsed.len());
++        for (i, job) in parsed {
+             #[cfg(feature = "diagnostics")]
+-            leaf_flags(&job, d, cpu as u64, i);
++            leaf_flags(&job, descs as u64 + (i as u64) * 48, cpu as u64, i as u64);
++            #[cfg(not(feature = "diagnostics"))]
++            let _ = i;
+             jobs.push(job);
+         }
+-    }
++        jobs
++    };
+     record(list, jobs, true);
+ }
+ 
+@@ -5174,7 +5487,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+ 
+ /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
+ /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
+-fn job(dest: u64, inputs: u64) -> Option<Job> {
++fn job(shadows: &mut ShadowCache, dest: u64, inputs: u64) -> Option<Job> {
+     let refuse = |r: Refusal| -> Option<Job> {
+         r.count();
+         discard(dest);
+@@ -5214,7 +5527,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
+     if top {
+         // 64-byte instance descriptions in title memory.
+         let len = u64::from(count) * 64;
+-        let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
++        let Some(copy) = shadows.find(at, len).filter(|c| c.left(at) >= len) else {
+             return refuse(Refusal::NoCopy);
+         };
+         let gpu = copy.gpu(at);
+@@ -5241,7 +5554,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
+     // local until all geometries pass validation.
+     let mut copies = GeometryCopies::new();
+     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+-        match geometry(at + i * 56, &mut copies) {
++        match geometry(shadows, at + i * 56, &mut copies) {
+             Ok((g, decode, positions, transform, seen)) => {
+                 if let Some((source, triangles, swap, ib_bytes)) = decode {
+                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
+@@ -5872,6 +6185,7 @@ type GeometryCopies = smallvec::SmallVec<[(Arc<crate::shadow::Shadow>, u64, u64)
+ /// `Transform3x4` is set by [`place_transforms`]), and its title side.
+ #[allow(clippy::type_complexity)]
+ fn geometry(
++    shadows: &mut ShadowCache,
+     g: u64,
+     copies: &mut GeometryCopies,
+ ) -> Result<
+@@ -5888,7 +6202,7 @@ fn geometry(
+         describe(g, 0)?;
+     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
+     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
+-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
++        let c = shadows.find(at, len).ok_or(Refusal::NoCopy)?;
+         if c.left(at) < len {
+             return Err(Refusal::NoCopy);
+         }
+@@ -6066,6 +6380,59 @@ const T_CHANGED: usize = 1;
+ #[cfg(feature = "diagnostics")]
+ const T_UNREADABLE: usize = 2;
+ 
++/// Splits a batch of acceleration-structure jobs so every TLAS build runs in a
++/// strictly later chunk than any preceding BLAS build in the same title call.
++///
++/// A single `record_jobs` pass snapshots [`MAP`] via [`live`] before publishing
++/// the pass's own BLAS builds, so a TLAS following a BLAS in the same pass
++/// would translate instance BLAS pointers against a stale table. Splitting
++/// before each TLAS that follows a BLAS ensures prior BLASes are published to
++/// [`MAP`] and synchronized by the preceding pass's trailing UAV barrier before
++/// the dependent TLAS pass runs.
++///
++/// Batches with no BLAS-before-TLAS order (empty, BLAS-only, TLAS-only, or
++/// `[TLAS..., BLAS...]`) are returned unsplit without moving or reallocating
++/// the input vector.
++fn split_mixed_rt_batches<T>(
++    items: Vec<T>,
++    is_top: impl Fn(&T) -> bool,
++) -> smallvec::SmallVec<[Vec<T>; 2]> {
++    let mut chunks = smallvec::SmallVec::new();
++    if items.is_empty() {
++        return chunks;
++    }
++    let mut seen_blas = false;
++    let needs_split = items.iter().any(|item| {
++        if is_top(item) {
++            seen_blas
++        } else {
++            seen_blas = true;
++            false
++        }
++    });
++    if !needs_split {
++        chunks.push(items);
++        return chunks;
++    }
++    let mut current = Vec::new();
++    let mut chunk_has_blas = false;
++    for item in items {
++        let top = is_top(&item);
++        if top && chunk_has_blas {
++            chunks.push(std::mem::take(&mut current));
++            chunk_has_blas = false;
++        }
++        if !top {
++            chunk_has_blas = true;
++        }
++        current.push(item);
++    }
++    if !current.is_empty() {
++        chunks.push(current);
++    }
++    chunks
++}
++
+ /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
+ /// passes, then the builds and the compacted sizes.
+ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+@@ -6074,6 +6441,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+         return;
+     }
+     let Some(ready) = made() else { return };
++    let chunks = split_mixed_rt_batches(jobs, |j| j.top);
+     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
+         for (copy, at, len) in &copies {
+             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+@@ -6091,7 +6459,15 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+                 }
+             }
+         }
+-        let passes = record_jobs(ready, l, jobs, rehydrate, &inputs);
++        let mut passes = false;
++        for chunk in chunks {
++            // Each non-empty `record_jobs` call publishes its builds to `MAP`
++            // and finishes with `rt_barriers` over its destinations, scratch,
++            // UAV inputs and shared pool (or a global UAV barrier when
++            // unscoped), so a dependent TLAS chunk sees the published BLAS
++            // entries in `live()` and is ordered after their builds.
++            passes |= record_jobs(ready, l, chunk, rehydrate, &inputs);
++        }
+         if passes {
+             // Our passes set the compute root signature and pipeline.
+             state.host_compute_lost();
+@@ -6102,6 +6478,124 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+     }
+ }
+ 
++#[cfg(test)]
++mod mixed_batch_split_tests {
++    use super::split_mixed_rt_batches;
++
++    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
++    struct Item {
++        id: usize,
++        top: bool,
++    }
++
++    fn blas(id: usize) -> Item {
++        Item { id, top: false }
++    }
++
++    fn tlas(id: usize) -> Item {
++        Item { id, top: true }
++    }
++
++    #[test]
++    fn empty_batch_returns_no_chunks() {
++        let chunks = split_mixed_rt_batches(Vec::<Item>::new(), |i| i.top);
++        assert!(chunks.is_empty());
++    }
++
++    #[test]
++    fn single_kind_and_tlas_before_blas_batches_stay_unsplit_without_reallocation() {
++        for batch in [
++            vec![blas(0)],
++            vec![blas(0), blas(1), blas(2)],
++            vec![tlas(0)],
++            vec![tlas(0), tlas(1)],
++            vec![tlas(0), blas(1)],
++            vec![tlas(0), tlas(1), blas(2), blas(3)],
++        ] {
++            let expected = batch.clone();
++            let ptr = batch.as_ptr();
++            let chunks = split_mixed_rt_batches(batch, |i| i.top);
++            assert_eq!(chunks.len(), 1);
++            assert_eq!(chunks[0], expected);
++            assert_eq!(chunks[0].as_ptr(), ptr);
++        }
++    }
++
++    #[test]
++    fn blas_followed_by_tlas_splits_before_tlas() {
++        assert_eq!(
++            split_mixed_rt_batches(vec![blas(0), tlas(1)], |i| i.top).as_slice(),
++            &[vec![blas(0)], vec![tlas(1)]],
++        );
++        assert_eq!(
++            split_mixed_rt_batches(vec![blas(0), blas(1), tlas(2)], |i| i.top).as_slice(),
++            &[vec![blas(0), blas(1)], vec![tlas(2)]],
++        );
++        assert_eq!(
++            split_mixed_rt_batches(vec![blas(0), blas(1), tlas(2), tlas(3)], |i| i.top).as_slice(),
++            &[vec![blas(0), blas(1)], vec![tlas(2), tlas(3)]],
++        );
++    }
++
++    #[test]
++    fn alternating_batches_isolate_every_tlas_after_preceding_blases() {
++        assert_eq!(
++            split_mixed_rt_batches(vec![blas(0), tlas(1), blas(2), tlas(3)], |i| i.top).as_slice(),
++            &[vec![blas(0)], vec![tlas(1), blas(2)], vec![tlas(3)]],
++        );
++        assert_eq!(
++            split_mixed_rt_batches(vec![tlas(0), blas(1), tlas(2)], |i| i.top).as_slice(),
++            &[vec![tlas(0), blas(1)], vec![tlas(2)]],
++        );
++    }
++
++    #[test]
++    fn exhaustive_patterns_preserve_order_and_dependency_invariants() {
++        for len in 0..=6usize {
++            for mask in 0..(1usize << len) {
++                let items: Vec<Item> = (0..len)
++                    .map(|i| Item { id: i, top: (mask & (1 << i)) != 0 })
++                    .collect();
++                let chunks = split_mixed_rt_batches(items.clone(), |i| i.top);
++
++                assert!(chunks.iter().all(|c| !c.is_empty()));
++                let flattened: Vec<Item> = chunks.iter().flatten().copied().collect();
++                assert_eq!(flattened, items);
++
++                let mut chunk_of = vec![0usize; len];
++                for (ci, chunk) in chunks.iter().enumerate() {
++                    let mut saw_blas_in_chunk = false;
++                    for item in chunk {
++                        if item.top {
++                            assert!(!saw_blas_in_chunk, "TLAS followed BLAS in chunk {ci} for mask {mask:#b}");
++                        } else {
++                            saw_blas_in_chunk = true;
++                        }
++                        chunk_of[item.id] = ci;
++                    }
++                }
++                for b in 0..len {
++                    if !items[b].top {
++                        for t in (b + 1)..len {
++                            if items[t].top {
++                                assert!(
++                                    chunk_of[t] > chunk_of[b],
++                                    "TLAS {t} not in a strictly later chunk than BLAS {b} for mask {mask:#b}",
++                                );
++                            }
++                        }
++                    }
++                }
++
++                let has_inversion = (0..len).any(|b| !items[b].top && ((b + 1)..len).any(|t| items[t].top));
++                if !has_inversion {
++                    assert!(chunks.len() <= 1, "unexpected split for mask {mask:#b}");
++                }
++            }
++        }
++    }
++}
++
+ /// Takes the next entry for a job index from an index-sorted table list.
+ #[inline]
+ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize) -> Option<&'a T> {
+@@ -9946,6 +10440,160 @@ mod triangles_shader_tests {
+         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
+         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+     }
++
++    #[test]
++    fn large_cards_use_larger_rt_block_chunks() {
++        assert_eq!(super::block_chunk_for(0), super::BLOCK_CHUNK);
++        assert_eq!(super::block_chunk_for(8 << 30), super::BLOCK_CHUNK);
++        assert_eq!(super::block_chunk_for(10 << 30), super::LARGE_BLOCK_CHUNK);
++        assert_eq!(super::block_chunk_for(16 << 30), super::LARGE_BLOCK_CHUNK);
++        assert_eq!(super::LARGE_BLOCK_CHUNK % (64 << 10), 0);
++    }
++
++    #[test]
++    fn rt_large_blocks_env_parsing() {
++        assert!(!super::parse_rt_large_blocks(None));
++        assert!(!super::parse_rt_large_blocks(Some("")));
++        assert!(!super::parse_rt_large_blocks(Some("0")));
++        assert!(!super::parse_rt_large_blocks(Some("off")));
++        assert!(!super::parse_rt_large_blocks(Some("FALSE")));
++        assert!(!super::parse_rt_large_blocks(Some("no")));
++        assert!(super::parse_rt_large_blocks(Some("1")));
++        assert!(super::parse_rt_large_blocks(Some("on")));
++        assert!(super::parse_rt_large_blocks(Some("TRUE")));
++        assert!(super::parse_rt_large_blocks(Some(" yes ")));
++    }
++
++    #[test]
++    fn span_cache_hits_evicts_and_invalidates_on_seq() {
++        let mut cache = super::SpanCache::<u32>::default();
++        let lookups = std::cell::Cell::new(0u32);
++        let fetch = |val: u32, from: u64, until: u64, end: u64| {
++            lookups.set(lookups.get() + 1);
++            Some((val, from, until, end))
++        };
++
++        assert_eq!(cache.get_with(1, 0x1000, 64, |_, _| fetch(1, 0x1000, 0x2000, 0x4000)), Some(1));
++        assert_eq!(lookups.get(), 1);
++        assert_eq!(cache.get_with(1, 0x1800, 128, |_, _| fetch(99, 0, 0, 0)), Some(1));
++        assert_eq!(lookups.get(), 1);
++        assert_eq!(cache.get_with(1, 0x1f00, 0x3000, |_, _| fetch(2, 0x1f00, 0x1f01, 0x5000)), Some(2));
++        assert_eq!(lookups.get(), 2);
++        assert_eq!(cache.get_with(1, 0x1f00, 0x3000, |_, _| fetch(20, 0x1f00, 0x1f01, 0x5000)), Some(20));
++        assert_eq!(lookups.get(), 3);
++        assert_eq!(cache.get_with(1, 0x1800, 128, |_, _| fetch(99, 0, 0, 0)), Some(1));
++        assert_eq!(lookups.get(), 3);
++        assert_eq!(cache.get_with(2, 0x1800, 128, |_, _| fetch(3, 0x1000, 0x2000, 0x4000)), Some(3));
++        assert_eq!(lookups.get(), 4);
++        assert_eq!(cache.get_with(2, 0x3000, 16, |_, _| fetch(4, 0x3000, 0x3100, 0x3200)), Some(4));
++        assert_eq!(cache.get_with(2, 0x4000, 16, |_, _| fetch(5, 0x4000, 0x4100, 0x4200)), Some(5));
++        assert_eq!(cache.get_with(2, 0x5000, 16, |_, _| fetch(6, 0x5000, 0x5100, 0x5200)), Some(6));
++        assert_eq!(cache.get_with(2, 0x6000, 16, |_, _| fetch(7, 0x6000, 0x6100, 0x6200)), Some(7));
++        assert_eq!(lookups.get(), 8);
++        assert_eq!(cache.get_with(2, 0x1800, 16, |_, _| fetch(8, 0x1000, 0x2000, 0x4000)), Some(8));
++        assert_eq!(lookups.get(), 9);
++    }
++
++    #[test]
++    fn rt_parallel_sizing_and_span_cache_env_parsing() {
++        for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
++            assert!(!super::parse_rt_parallel_sizing(off), "parallel sizing should default off for {off:?}");
++        }
++        for on in [Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
++            assert!(super::parse_rt_parallel_sizing(on), "parallel sizing should enable for {on:?}");
++        }
++        for on in [None, Some(""), Some("1"), Some("on"), Some("TRUE"), Some(" yes ")] {
++            assert!(super::parse_rt_span_cache(on), "span cache should default on for {on:?}");
++        }
++        for off in [Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
++            assert!(!super::parse_rt_span_cache(off), "span cache should disable for {off:?}");
++        }
++    }
++
++    #[test]
++    fn apply_rehydrate_fast_build_rewrites_blas_only() {
++        let compact = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
++        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
++        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
++        assert_eq!(
++            super::apply_rehydrate_fast_build(false, compact | fast_trace),
++            compact | fast_build
++        );
++        assert_eq!(
++            super::apply_rehydrate_fast_build(true, compact | fast_trace),
++            compact | fast_trace
++        );
++    }
++
++    #[test]
++    fn parse_rehydrate_fast_build_defaults_off_and_honors_enable() {
++        assert!(!super::parse_rehydrate_fast_build(None));
++        assert!(!super::parse_rehydrate_fast_build(Some("")));
++        assert!(!super::parse_rehydrate_fast_build(Some("0")));
++        assert!(!super::parse_rehydrate_fast_build(Some("off")));
++        assert!(!super::parse_rehydrate_fast_build(Some("FALSE")));
++        assert!(!super::parse_rehydrate_fast_build(Some("no")));
++        assert!(super::parse_rehydrate_fast_build(Some("1")));
++        assert!(super::parse_rehydrate_fast_build(Some("on")));
++        assert!(super::parse_rehydrate_fast_build(Some("true")));
++        assert!(super::parse_rehydrate_fast_build(Some(" yes ")));
++    }
++
++    #[test]
++    fn size_items_parallel_with_honors_disable_and_preserves_order() {
++        for enabled in [false, true] {
++            for len in [0usize, 1, 15, 16, 17, 64, 100] {
++                let mut items: Vec<(usize, u32)> = (0..len).map(|i| (i, 0)).collect();
++                super::size_items_parallel_with(enabled, &mut items, |(idx, count)| {
++                    *idx = (*idx).wrapping_mul(3).wrapping_add(7);
++                    *count += 1;
++                });
++                let expected: Vec<(usize, u32)> = (0..len)
++                    .map(|i| (i.wrapping_mul(3).wrapping_add(7), 1))
++                    .collect();
++                assert_eq!(items, expected, "order/transform mismatch for enabled={enabled} len={len}");
++            }
++        }
++    }
++
++    #[test]
++    fn size_items_parallel_preserves_order_across_serial_and_chunked_batches() {
++        for len in [0usize, 1, 15, 16, 17, 64, 100] {
++            let mut items: Vec<(usize, u32)> = (0..len).map(|i| (i, 0)).collect();
++            super::size_items_parallel(&mut items, |(idx, count)| {
++                *idx = (*idx).wrapping_mul(3).wrapping_add(7);
++                *count += 1;
++            });
++            let expected: Vec<(usize, u32)> = (0..len)
++                .map(|i| (i.wrapping_mul(3).wrapping_add(7), 1))
++                .collect();
++            assert_eq!(items, expected, "order/transform mismatch for len={len}");
++        }
++    }
++
++    #[test]
++    fn job_is_send() {
++        fn assert_send<T: Send>() {}
++        assert_send::<super::Job>();
++    }
++
++    #[test]
++    fn can_batch_built_dests_requires_threshold_and_unique_nonzero_dests() {
++        let short: Vec<u64> = (1..=15).collect();
++        assert!(!super::can_batch_built_dests(&short));
++
++        let distinct: Vec<u64> = (1..=16).collect();
++        assert!(super::can_batch_built_dests(&distinct));
++
++        let mut dup = distinct.clone();
++        dup[15] = 4;
++        assert!(!super::can_batch_built_dests(&dup));
++
++        let mut with_zeros: Vec<u64> = (1..=14).collect();
++        with_zeros.push(0);
++        with_zeros.push(0);
++        assert!(super::can_batch_built_dests(&with_zeros));
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -10042,9 +10690,10 @@ mod prebuilt_tests {
+         assert!(reader.copy(pinned, &v, copy));
+         assert!(reader.compact(&mut COPY_ACCESS.lock().unwrap(), compacting));
+         let header = [0u32; 6];
++        let mut shadows = ShadowCache::new(false);
+         let mut jobs: Vec<_> = [pinned, free, compacting, pinned, free]
+             .into_iter()
+-            .map(|at| job(at, header.as_ptr() as u64).unwrap())
++            .map(|at| job(&mut shadows, at, header.as_ptr() as u64).unwrap())
+             .collect();
+         let mut writer = ListAccess::new(3);
+         writer.claim_jobs(&mut jobs);
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 46a9412..c9c55de 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -4518,6 +4518,10 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+ /// ([`buffers_mut`]).
+ static OPENED: AtomicU64 = AtomicU64::new(0);
+ 
++pub(crate) fn opened() -> u64 {
++    OPENED.load(Ordering::Acquire)
++}
++
+ /// An answer of [`lookup`] a thread keeps: while the table is as it was
+ /// (`opened`), every ask `[address, end)` with `from <= address < until` and
+ /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
+@@ -6163,6 +6167,12 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+     found(address, len).map(Found::shared)
+ }
+ 
++/// Like [`try_find_with_span`], discarding transient upload errors.
++#[track_caller]
++pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
++    try_find_with_span(address, len).ok().flatten()
++}
++
+ /// A registered buffer couldn't get its card allocation or initial upload.
+ /// A later lookup can retry. Callers that would cache a null
+ /// view or defer a read past the source's lifetime must distinguish this
+-- 
+2.54.0.windows.1
+

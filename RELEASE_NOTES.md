@@ -1,27 +1,21 @@
-# VODKA-RDNA2 `v0.9.2-rdna2.3` (RX 6600 / RDNA 2)
+# VODKA-RDNA2 `v0.9.2-rdna2.4` (RX 6600 / RDNA 2)
 
-Drop-in executables — **no `.cmd` or `.ps1` launcher scripts required**. Just replace `vodka.exe` and `vodka-launcher.exe`, then click **Play**.
+Drop-in **`vodka.exe` + `vodka-launcher.exe`** — no `.cmd` or `.ps1` wrapper scripts needed. Matching build stamp (`v0.9.2-rdna2.4-wave2`) clears the launcher's 9-bit tile stamp warning.
 
-## Highlights vs `v0.9.2-rdna2.1`
-- **All 7 RDNA 2 defaults baked into `vodka-launcher.exe`** (overridable via env):
-  `LARP_ALIAS_TILED=1`, `LARP_PRESENT_MAX_INFLIGHT=2`, `LARP_RT_SCOPED_BARRIERS=1`, `LARP_COPY_SLAB_BUDGET=1`, `LARP_RESIDENCY_IDLE_LOW=1`, `LARP_ARENA_KEEP=512`, `LARP_KILLS_GO_ON=rdna2-exclusions`.
-  - Proven live: `AliasPool` `1525 MB → 581 MB (-944 MB)`, `at_budget` `91.5% → 0.0%`, hitches `322/m → 2.5–3.4/m`.
-- **Safe `LARP_KILLS_GO_ON=rdna2-exclusions`:** fixes the 90° stair-stepped tree-crown outlines (`larp #3027`) on RDNA 2 while still excluding the 5 `RDNA_DISCARD_PROGRAMS` hang hashes (upstream `rdna-exclusions` is a no-op on RX 6600).
-- **First-person FOV slider raised to `140°`** (was `120°`).
-- **`LARP_FSR_VERSION` hook** (default remains `FSR 4.1.2` INT8 ML, verified cleaner and matching/beating `3.1.6` FPS).
-- **Community fork fixes ported** *(unit-tested & build-verified; ready for live validation)*:
-  - `LARP_D16_BIAS` (`vodka-rdna` `c4ef4b58`): scales `D16_S8` shadow `DepthBias ×256` (opt-out `=0`).
-  - `LARP_XELL_SLEEP` default-off (`neon-agi/tequila` `6fd0212d`): avoids AMD `libxell.dll` 120–132 ms stutter collapses under `XeSS FG 2x` + `cap=40` (opt-in `=1`).
-  - `LARP_RESIDENCY_TITLE_HEAP` (`vodka-continued` `d4c75bad` / Darner PR #1180): pins the `174 MB` `FedHeap` at `HIGH` priority on nearly full 8 GB cards (opt-out `=0`).
-- **Auto-updates disabled** (`UPDATES = false`, `update_mode: "manual"`).
+## Key Results (RX 6600 8 GB, 1920x1080, `FSR 4.1.2 Ultra Quality` + `XeSS FG 2x`)
+- **Stock VODKA v0.9.2 (`S3`, 71.5m):** `23.4 → 11.2 FPS` (`5–12` night VC), **`322` hitches/min**, `at_budget=91.5%`, `AliasPool=1514 MB`.
+- **`v0.9.2-rdna2.3` (8.2m):** `24.39 FPS` (`min 20.3`), `3.7` hitches/min, `at_budget=0.00%`, `AliasPool=581 MB`.
+- **`v0.9.2-rdna2.4` (Batch 1 + Wave 2):** **`28.11 FPS` avg** (`p50 28.1`, `p01 23.2`, `min 22.6`, `max 32.9`), **`35.79 ms`**, **`1.29` hitches/min (`-99.6%` vs stock, `-41%` vs Batch 1 alone)**, `card_mb max=6407 MB`, `over_target=1.7%`, **`at_budget=0.00%` (`0/289,800`)**, `0` errors / `0` TDR / `EXIT_CODE=0`.
+- **Wave 2 head-to-head vs `rdna2.3` (same Batch 1 flags):** **`+1.01 FPS`**, `-1.35 ms`, `-41%` hitches, `-172 MB` avg VRAM even at `+16.6%` higher draw count (`5717` vs `4904`).
+- **Warm start:** ~9–35 seconds.
 
-## Daylight / Night A/B Summary (RX 6600 8 GB, 1920x1080)
-- `FSR 4.1.2` vs `3.1.6`: `25.92` vs `25.83 FPS` (`3.1.6` adds mush/shimmer) → **keep `4.1.2`**.
-- Default `lod_scale` vs `0.75`: **`25.06` vs `23.72 FPS`**, `draws -21%`, `gpu_w 3.52 → 0.70 ms`, `over_target 31.2% → 1.3%` → **keep default**.
-- `XeSS FG 2x` vs `FSR FG 3.1.6`: `4.7` vs **`19.7` hitches/min**, `gpu_w 0.70` vs `3.76 ms` → **keep `XeSS FG 2x`**.
+## What Changed vs `v0.9.2-rdna2.3`
+- **Baked Batch 1 shader flags into `vodka-launcher.exe`** (now **10** RDNA 2 defaults total): `LARP_COHERENT_VIEWS=0`, `LARP_BVH_FENCES=0`, `LARP_SHADER_OPT=32767` (overridable via env).
+- **Merged Wave 2 (`rt.rs` / `shadow.rs`):** `split_mixed_rt_batches` (`vodka-continued` `0ef6ff13`) + `LARP_RT_SPAN_CACHE` default ON (`vodka-rdna` PR #10) + opt-in `LARP_RT_PARALLEL_SIZING`, `LARP_RT_LARGE_BLOCKS`, `LARP_RT_REHYDRATE_FAST_BUILD`.
+- **Unified `VODKA_BUILD_ID = v0.9.2-rdna2.4-wave2`** across both executables.
 
 ## Checksums
-- `vodka.exe`: `C48B317576DD7D652931AAF5E5AE572A74B5490995D2924131569E76E52DD3B2` (`41,420,800` B)
-- `vodka-launcher.exe`: `5B04D1D64EA239789CBDBD228CF878B3ECB9DFDBEC0598292EB3FC1F33009316` (`21,753,344` B)
+- `vodka.exe`: `702DB232FEE48B573D0DE2C63D9121C03111DADC38E9C3DF6C4DAC71ADADB357` (`41,462,784` B)
+- `vodka-launcher.exe`: `8419282E2693701642B4055982D515E18424A27DF03A8B3284BC80A77176B475` (`21,276,160` B)
 
 *No game files, saves, caches, third-party mods, or proprietary SDK DLLs are included.*

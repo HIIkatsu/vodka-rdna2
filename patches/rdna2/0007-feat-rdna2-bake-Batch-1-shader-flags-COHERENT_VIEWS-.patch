@@ -1,0 +1,36 @@
+From 98a4de5d404cbf512f49cf5937174d03860cc0ac Mon Sep 17 00:00:00 2001
+From: HIIkatsu <HIIkatsu@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:55:49 +0300
+Subject: [PATCH 7/7] feat(rdna2): bake Batch 1 shader flags (COHERENT_VIEWS=0,
+ BVH_FENCES=0, SHADER_OPT=32767) into launcher for v0.9.2-rdna2.4
+
+---
+ launcher/src-tauri/src/process/environment.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index 0764f24..abc44c4 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -235,6 +235,9 @@ const RDNA2_DEFAULTS: &[(&str, &str)] = &[
+     ("LARP_RESIDENCY_IDLE_LOW", "1"),
+     ("LARP_ARENA_KEEP", "512"),
+     ("LARP_KILLS_GO_ON", "rdna2-exclusions"),
++    ("LARP_COHERENT_VIEWS", "0"),
++    ("LARP_BVH_FENCES", "0"),
++    ("LARP_SHADER_OPT", "32767"),
+ ];
+ 
+ fn rdna2_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
+@@ -757,5 +760,8 @@ mod rdna2_defaults_tests {
+         assert_eq!(envs[OsStr::new("LARP_COPY_SLAB_BUDGET")], Some(OsStr::new("1")));
+         assert_eq!(envs[OsStr::new("LARP_RESIDENCY_IDLE_LOW")], Some(OsStr::new("1")));
+         assert_eq!(envs[OsStr::new("LARP_KILLS_GO_ON")], Some(OsStr::new("rdna2-exclusions")));
++        assert_eq!(envs[OsStr::new("LARP_COHERENT_VIEWS")], Some(OsStr::new("0")));
++        assert_eq!(envs[OsStr::new("LARP_BVH_FENCES")], Some(OsStr::new("0")));
++        assert_eq!(envs[OsStr::new("LARP_SHADER_OPT")], Some(OsStr::new("32767")));
+     }
+ }
+-- 
+2.54.0.windows.1
+
