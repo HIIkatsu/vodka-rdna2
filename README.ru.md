@@ -1,70 +1,60 @@
-<div align="center">
+# VODKA-RDNA2 (`v0.9.2-rdna2.3`)
 
-# VODKA-RDNA2 (`v0.9.2-rdna2.1`)
+Форк **VODKA v0.9.2** (`330ec3044bb28214297d22537148ecd81efd78fd`), оптимизированный под **AMD RDNA 2 (`RX 6000` / `gfx1032`)**.  
+Все замеры сняты на **Ryzen 5 5600 · Radeon RX 6600 8 GB · 32 GB DDR4 · Windows 11 · Adrenalin 26.12.1 (ReBAR выкл.) · 1920x1080**.
 
-**Исправления утечек VRAM/RAM, компактный пул RT-слэбов и настройка стабильности для AMD RDNA 2 / RX 6600 8 GB на базе VODKA v0.9.2 (`330ec304`).**
+> **Никаких `.cmd` и `.ps1` не нужно.**  
+> Просто замени `vodka.exe` и `vodka-launcher.exe` и запускай игру обычным ярлыком — все 7 RDNA 2 флагов уже вшиты в лаунчер, а автообновление отключено, чтобы сборку ничего не перезаписало.
 
-[English](README.md) | [Русский](README.ru.md) | [Release Notes](RELEASE_NOTES.md)
-
-![Base](https://img.shields.io/badge/base-VODKA%20v0.9.2%20(330ec304)-2563eb)
-![Target](https://img.shields.io/badge/GPU-AMD%20RDNA%202%20%2F%20RX%206600%208%20GB-ed1c24)
-![License](https://img.shields.io/badge/license-GPL--3.0-16a34a)
-
-</div>
-
-> **Уведомление GPLv3:** Это модифицированный форк VODKA v0.9.2 (`330ec3044bb28214297d22537148ecd81efd78fd`). В репозитории нет игровых файлов, сохранений, кэшей, сторонних модов или проприетарных DLL (`xess/`, `fsr/`, `D3D12/`).
+[English README → README.md](README.md) · [Примечания к релизу → RELEASE_NOTES.md](RELEASE_NOTES.md)
 
 ---
 
-## Измеренные результаты (RX 6600 8 GB)
+## Реальные замеры (RX 6600 8 GB, 1920x1080)
 
-Все цифры взяты из реальных логов `launcher.log` на Ryzen 5 5600 + RX 6600 8 GB (ReBAR OFF / `BAR0 = 256 MiB`, 1080p FSR Quality, XeSS FG 2x, `mods/` 1.04 GiB):
+### 1. Исправление утечек VRAM и ночной просадки
 
-- **Ночной Vice City:** `5-12` -> **`24.6-26.3` нативных FPS** (**`49-53 FPS` с XeSS FG 2x**)
-- **Статтеры (hitches):** `23 050` -> **`292`** (**`322/мин` -> `9.1/мин`**, **-93.9%/мин vs R1**, **-79.3% vs S4**)
-- **Время на/выше лимита VRAM:** `91.5%` -> **`9.5%`** (**-83.8% vs S4**)
-- **Пик `card_mb`:** `8 105` -> **`7 126 MB`** (**-979 MB vs S3**, **-646 MB vs R1**)
-- **`RayTracing` в конце сессии:** `859` -> **`419 MB`** (**-51% vs S3**); **пик `Textures`:** `1 173` -> **`933 MB`** (**-240 MB**)
-- **Пик `rt_unleased`:** `242 MB (74.2%)` -> **`115 MB (38.8%)`** (R2 S6; `121 MB` в S7)
-- **`compact_unread%`:** `47.8%` -> **`21.3%`**; **`unread_zero_or_bad`:** `1 133` -> **`89`**
-- **Стабильность:** 0 `ERROR`, 0 `freeze`, 0 `refused`, 0 визуальных артефактов.
+| Сборка / Сессия | Длительность | Нативный FPS (`avg / min`) | Хитчей/мин | `card_mb` (`max / end`) | `at_budget` | `AliasPool` |
+|---|---|---:|---:|---:|---:|---:|
+| **Оригинальная VODKA v0.9.2** (`S3`) | 71.5 мин | `23.4 → 11.2` *(5–12 ночью в VC)* | `322.0` | `8105` | **`91.5%`** | `1514 MB` |
+| **Оригинальная v0.9.2** (`S4`) | 22.7 мин | `23.6 / 14.5` | `43.9` | `7572 / 7369` | `58.6%` | `1514 MB` |
+| **Round 1** (`266cd41`) | 37.3 мин | `21.8 / 12.2` | `149.7` | — | — | — |
+| **Round 2** (`157e7b3`) | 12.7 мин | `19.1 / 10.3` | — | *(rt_unleased 242 → 115 MB)* | — | — |
+| **Phase 2** (`S7`, `rt_local_shadows=low`) | 32.1 мин | **`26.0 / 15.8`** *(24.6–26.3 ночью в VC)* | `9.1` | `7126 / 6742` | `9.5%` | — |
+| **Долгая ночь** (`S8`, полные текстуры + med) | 34.4 мин | **`26.0 / 18.8`** *(p50 25.7, 51 FG)* | **`3.4`** (`-98.9%`) | `7208 / 7013` | — | `1525 MB` |
+| **Вшитые флаги `S9`** (`Ultra Quality`, `ALIAS_TILED=1`) | 6.1 мин | **`25.1 / 20.5`** *(0 хитчей 3–6м)* | **`2.5`** | **`6466 / 6167`** | **`0.0%`** | **`581 MB (-944 MB)`** |
 
-| Метрика | Stock S3 (71.5м) | Stock S4 (22.7м) | R1 S5 (37.3м) | R2 S6 (12.7м) | Phase 2 S7 (32.1м) |
-|---|---:|---:|---:|---:|---:|
-| FPS средний / мин | 23.4 -> 11.2 -> 12.8 | 23.6 / 14.5 | 21.8 / 12.2 | 19.1 / 10.3 | **26.0 / 15.8** |
-| FPS (`6k-7.5k` draws) | 23.4 -> 11.2 | 21.8 | 18.7 | 18.4 | **23.9** |
-| `gpu_ms` / `prep_ms` | 1.8 -> 27.0 / - | 4.2 / 2.6 | 5.1 / 3.2 | 3.4 / 3.9 | **2.8 / 3.1** |
-| Hitches (`n` / в мин) | 23 050 (322.5/м) | 999 (43.9/м) | 5 588 (149.7/м) | 3 287 (258.4/м) | **292 (9.1/м)** |
-| `card_mb` макс / конец | 8 105 / 7 613 | 7 572 / 7 369 | 7 772 / 7 569 | 7 717 / 7 156 | **7 126 / 6 742** |
-| `at_budget%` | 91.5% | 58.6% | 42.9% | 78.4% | **9.5%** |
-| `AliasPool` (MB) | 1 514 -> 1 351 | 1 514 | 1 514 | 1 514 | **1 433** |
-| `rt_unleased` макс / конец | 237 / - | 136 / 50 | 242 / 57 | **115 / 50** | 121 / 88 |
-| `compact_unread%` | 47.4% | 47.7% | 47.8% | 29.0% | **21.3%** |
+### 2. A/B тесты (только 3D-геймплей, `>2000 draws`)
 
-## Что еще не успело включиться в S7
+| Прогон | Конфиг | FPS | `frame ms` | `gpu_w` (fence) | Draws | Hitch/m | `card_mb` avg/max | `over_target` | Итог |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **R1** | `FSR 4.1.2` + `XeSS FG 2x` (вшитые флаги) | **25.92** | `38.80` | `0.79` | `5357` | `1.4` | `5719 / 6060` | **`0.0%`** | Чистая база |
+| **R2** | `FSR 3.1.6` + `VSB` + `PRELUDE` | `25.83` | `38.87` | `1.58` | `5157` | `1.5` | `6077 / 6139` | `0.5%` | Мыло вдали и мерцание — **оставили 4.1.2** |
+| **R3 cold** | `4.1.2` + `KGO=all` + `next` (первый старт) | `23.82` | `42.29` | `1.33` | `5903` | `4.2` | `6230 / 6452` | `13.9%` | **90° контуры над кронами ушли** |
+| **R3 warm** | 52 мин ночь VC (`KGO=all` + `lod=0.75`) | `22.22` | `45.80` | `7.54` | `5317` | `10.9` | `6425 / 6787` | `75.6%` | Без утечек (`pipelines=22.7k`, `ram=8 GB`) |
+| **A** | `no-prelude`, `lod_scale=0.75`, `soft`, `RCAS 0.3` | `23.72` | `42.40` | `3.52` | `7089` | `5.0` | `6363 / 6667` | `31.2%` | `lod=0.75` тяжеловат |
+| **B** | **Дефолт `lod_scale`**, `soft`, `RCAS 0.3`, `XeSS FG` | **25.06** | **`40.11`** | **`0.70`** | **`5601`** | `4.7` | **`6116 / 6199`** | **`1.3%`** | **Оптимальный баланс (`+1.34 FPS`, `-21% draws`)** |
+| **C** | `FG = fsr` (`3.1.6`) вместо `xess` | `24.59` | `40.80` | `3.76` | `4785` | **`19.7`** | `5987 / 6216` | `0.4%` | 4× хитчей, рваный пейсинг — **оставили XeSS FG** |
 
-Из-за особенностей `Start-Process` в PowerShell 5.1 в сессии S7 не применились три переменные окружения:
+---
 
-- **`LARP_ALIAS_TILED=1`** (`AliasPool` остался `1 433 MB` при реальных `273 MB` страниц игры).
-- **`LARP_COPY_SLAB_BUDGET=1`** (в логе `on=false`).
-- **`LARP_RESIDENCY_IDLE_LOW=1`** (`idle_lowered=0`).
+## Что нового в `v0.9.2-rdna2.3` (против `v0.9.2-rdna2.1`)
 
-В `launch-vodka-phase2.ps1` это исправлено через `ProcessStartInfo` с `UseShellExecute = $false`.
+1. **Вшитые в лаунчер 7 флагов для RDNA 2** (без `.cmd`, пользовательские env по-прежнему имеют приоритет): `LARP_ALIAS_TILED=1`, `LARP_PRESENT_MAX_INFLIGHT=2`, `LARP_RT_SCOPED_BARRIERS=1`, `LARP_COPY_SLAB_BUDGET=1`, `LARP_RESIDENCY_IDLE_LOW=1`, `LARP_ARENA_KEEP=512`, **`LARP_KILLS_GO_ON=rdna2-exclusions`**.
+2. **Безопасный `LARP_KILLS_GO_ON=rdna2-exclusions`** — включает фикс 90° контуров над кронами деревьев на RDNA 2, исключая 5 известных hang-хэшей `RDNA_DISCARD_PROGRAMS` (в апстриме `rdna-exclusions` на RX 6600 был пустым no-op).
+3. **Ползунок FOV от первого лица расширен до `140°`** (было `120°`, `Настройки → Игра → Камера`).
+4. **Хук `LARP_FSR_VERSION`** (дефолт — `FSR 4.1.2`, можно принудительно тестировать `3.1.6`/`2.3.4`).
+5. **Перенесены 3 фикса из форков** *(юнит-тесты и релизная сборка чистые; ждут живой проверки)*:
+   - **`LARP_D16_BIAS`** (`vodka-rdna` `c4ef4b58`) — масштаб `DepthBias ×256` для `D16_S8`-теней, убирает кольца/полосы самозатенения.
+   - **`LARP_XELL_SLEEP` default-off** (`neon-agi/tequila` `6fd0212d`) — отключает `xellSleep` по умолчанию, убирая 120–132 мс фризы на AMD с `XeSS FG 2x` + `cap=40`.
+   - **`LARP_RESIDENCY_TITLE_HEAP`** (`vodka-continued` `d4c75bad` / Darner #1180) — закрепляет `FedHeap 174 MB` в приоритете `HIGH`, чтобы WDDM не вытеснял его в RAM на 8 ГБ картах.
 
-## Основные исправления
+## Установка
+1. Сделай бэкап текущих `vodka.exe` и `vodka-launcher.exe`.
+2. Распакуй **`vodka.exe`** и **`vodka-launcher.exe`** из архива релиза поверх старых.
+3. По желанию обнови `settings.ini` по [`scripts/rdna2/settings.ini.recommended`](scripts/rdna2/settings.ini.recommended).
+4. Запускай обычным **`vodka-launcher.exe`**. При первом запуске с `rdna2-exclusions` шейдеры один раз пересоберутся в отдельный манифест.
 
-- **`5279db0`** (`fix(gpu,mips)`): очистка `SLOTS`/`OFF_SLOTS` при освобождении регионов (`rt.rs`, `regions.rs`, `wcheap.rs`); изоляция tight RT-слэбов от `CardTilesFixed`; `POOL_CHUNK` 256 KiB на tight VRAM; пул `QueryStaging` (`<=64 KiB`, макс. 4); 1 Hz `memory::sweep()` + фикс `self.handed` (`memory.rs`); фикс `SMALL_LISTS` `completed_leases` (`host.rs`); динамический `pager::rescale_categories()`, `staging::trim()` под давлением, `pieces::trim_upload()`, очистка `texture::THROUGH`; дедупликация `VIEW_IMAGES` (`apps/larp/src/mips.rs`); очистка мертвых `Weak` в `PIPELINE_NAMES` (`pipeline/make.rs`); диагностика `title_compacted_from/to` и 4 счетчика `compact_unread`.
-- **`154306e`** (`fix(rt)`): освобождение `writers` на 5 ранних `continue` в `rt.rs`; уменьшение tight RT-слэбов до **1 MiB** (`own` > 512 KiB); счетчики `uw_same_list`, `uw_cross_list`, `uw_max_writers`, `slots_pruned`; `#[cfg(test)]` на неиспользуемом `take_stale_tables`.
-- **Лаунчер** (`launcher/src-tauri/src/platform/mod.rs`): `UPDATES = false` и `update_mode = "manual"` на Windows, чтобы автообновление не перезаписывало пропатченный `vodka.exe`.
-
-## Быстрый старт
-
-1. Сохраните исходную папку VODKA v0.9.2 (`shader-replace/`, `D3D12/`, `fsr/`, `xess/`, `SDL3.dll` не трогать).
-2. Сделайте бэкап `vodka.exe` и `vodka-launcher.exe`, затем скопируйте пропатченные бинарники.
-3. Примените `settings.ini.recommended` в `%APPDATA%\app.skuza.vodka\data\7952987A\settings.ini` (при закрытой игре). Главное: `rt_local_shadows = low` (вместо 33 списков инстансов будет 1), убрать явный `grass_lod = 1`, сбросить `tex_lod_scale_*` и `world_height_shadow_quality`, поставить `texture_sharpness = soft` и `reflex = off`.
-4. В `launcher-config.json` задайте `streamBudget = 2560`, `keptMipsMb = 128`.
-5. Запускайте через `launch-vodka-phase2.cmd` (`launch-vodka-phase2.ps1`). Не включайте слепо `LARP_RT_FULL_TLAS=0`, `LARP_RT_MAX_BATCH=0`, `LARP_RT_ORDER_POSITION_COPIES=0`, `LARP_RT_COMPACT_PREBUILT=1`, `LARP_RT_STAGE_POST_BUILD=0`, `LARP_AMD_FAST_FP=1`, `LARP_COHERENT_VIEWS=0`, `LARP_BVH_FENCES=0`, `LARP_PLAIN_INTS=0` (подробные риски в [README.md](README.md)).
-
-## Лицензия
-
-**GPLv3** ([LICENSE](LICENSE)). Сборка из исходников: `rustc 1.98.1`, `RUSTFLAGS="-C target-cpu=x86-64-v3"`, `CARGO_PROFILE_RELEASE_LTO=thin` (подробные команды в [README.md](README.md)).
+## SHA-256 (`v0.9.2-rdna2.3`)
+- `vodka.exe`: `C48B317576DD7D652931AAF5E5AE572A74B5490995D2924131569E76E52DD3B2`
+- `vodka-launcher.exe`: `5B04D1D64EA239789CBDBD228CF878B3ECB9DFDBEC0598292EB3FC1F33009316`

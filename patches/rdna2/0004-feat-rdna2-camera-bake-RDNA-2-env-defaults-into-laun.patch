@@ -1,0 +1,260 @@
+From 65610b280bc27260c66155d4bf0c4ef834885ca6 Mon Sep 17 00:00:00 2001
+From: HIIkatsu <HIIkatsu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:57:07 +0300
+Subject: [PATCH 4/5] feat(rdna2,camera): bake RDNA 2 env defaults into
+ launcher and raise first-person FOV cap to 140
+
+---
+ apps/larp/src/first_person_fov.rs             |   8 +-
+ crates/larp-game/src/settings.rs              |   2 +
+ crates/larp-hle/src/settings/menu/tests.rs    |   8 +-
+ launcher/src-tauri/src/process/environment.rs | 118 ++++++++++++++++++
+ 4 files changed, 128 insertions(+), 8 deletions(-)
+
+diff --git a/apps/larp/src/first_person_fov.rs b/apps/larp/src/first_person_fov.rs
+index 2fb3518..eb90e81 100644
+--- a/apps/larp/src/first_person_fov.rs
++++ b/apps/larp/src/first_person_fov.rs
+@@ -36,7 +36,7 @@ fn trace_lens() -> bool {
+ /// the actual lens so a zoom, including its easing, keeps the same ratio.
+ /// The frame copy at 0x53afaa0 accepts 1..=130 vertical degrees.
+ fn adjusted(native: f32, horizontal: f32) -> Option<f32> {
+-    if !(70.0..=120.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
++    if !(70.0..=140.0).contains(&horizontal) || !(1.0..=130.0).contains(&native) {
+         return None;
+     }
+     let half_tan = |degrees: f32| (f64::from(degrees).to_radians() * 0.5).tan();
+@@ -312,7 +312,7 @@ mod tests {
+ 
+     #[test]
+     fn horizontal_reference_and_relative_zoom_are_preserved() {
+-        for degrees in 70..=120 {
++        for degrees in 70..=140 {
+             let requested = degrees as f32;
+             let normal = adjusted(54.0, requested).unwrap();
+             let zoom = adjusted(27.0, requested).unwrap();
+@@ -343,10 +343,10 @@ mod tests {
+         for native in [0.0, -1.0, 131.0, f32::NAN, f32::INFINITY] {
+             assert_eq!(adjusted(native, 90.0), None);
+         }
+-        for target in [0.0, 69.0, 121.0, f32::NAN, f32::INFINITY] {
++        for target in [0.0, 69.0, 141.0, f32::NAN, f32::INFINITY] {
+             assert_eq!(adjusted(54.0, target), None);
+         }
+-        assert_eq!(adjusted(130.0, 120.0), None);
++        assert_eq!(adjusted(130.0, 140.0), None);
+         assert!(supported(BUILD));
+         assert!(!supported("unknown"));
+         assert!(!supported(&BUILD[..8]));
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 86e2448..e3b7786 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -1360,6 +1360,8 @@ pub const SETTINGS: &[Setting] = &[
+             90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+             100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+             110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
++            121, 122, 123, 124, 125, 126, 127, 128, 129, 130,
++            131, 132, 133, 134, 135, 136, 137, 138, 139, 140,
+         ],
+         when: When::Now,
+         env: None,
+diff --git a/crates/larp-hle/src/settings/menu/tests.rs b/crates/larp-hle/src/settings/menu/tests.rs
+index 6c6f14a..6d8b25c 100644
+--- a/crates/larp-hle/src/settings/menu/tests.rs
++++ b/crates/larp-hle/src/settings/menu/tests.rs
+@@ -1191,19 +1191,19 @@ fn mouse_uses_the_displayed_rows_and_drags_outside_until_release_or_focus_loss()
+     assert!(mouse::handle(&mut s, down, slider, now));
+     assert_eq!(s.menu.selected(), Some(item));
+     assert!(mouse::handle(&mut s, Pointer { down: true, ..moved }, Point::new(2000.0, -10.0), now));
+-    assert_eq!(first_person_fov(), Some(120.0));
++    assert_eq!(first_person_fov(), Some(140.0));
+     assert_eq!(s.file.text(), text);
+     assert!(mouse::handle(&mut s, Pointer { released: true, ..moved }, Point::new(2000.0, -10.0), now));
+     assert!(s.menu.drag.is_none() && s.menu.pending.is_none());
+-    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "120"));
++    assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace("91", "140"));
+ 
+     // Saving through a file as its own parent fails. Roll back the preview.
+     s.path = path.join("settings.ini");
+     assert!(mouse::handle(&mut s, down, slider, now));
+-    assert_ne!(first_person_fov(), Some(120.0));
++    assert_ne!(first_person_fov(), Some(140.0));
+     assert!(mouse::poll(&mut s, None, now));
+     assert!(s.menu.drag.is_none() && s.menu.status.as_ref().unwrap().problem);
+-    assert_eq!(first_person_fov(), Some(120.0));
++    assert_eq!(first_person_fov(), Some(140.0));
+     s.path = path.clone();
+     assert!(act(&mut s, Action::Reset, now));
+     assert_eq!(first_person_fov(), None);
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index a8701a3..462f87c 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -155,6 +155,7 @@ pub(super) fn prepare_command_for_gpu(
+             warp,
+             display: None,
+             nvidia_arch,
++            amd_arch: || None,
+         },
+     )
+ }
+@@ -199,6 +200,10 @@ pub(super) fn build(
+                 let hw = crate::hardware::detect();
+                 (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
+             },
++            amd_arch: || {
++                let hw = crate::hardware::detect();
++                (hw.vendor_id == Some(0x1002)).then_some(hw.arch)
++            },
+         },
+     )
+ }
+@@ -207,6 +212,7 @@ struct LaunchAdapter<'a> {
+     warp: Option<&'a std::ffi::OsStr>,
+     display: Option<(u32, u32)>,
+     nvidia_arch: fn() -> Option<String>,
++    amd_arch: fn() -> Option<String>,
+ }
+ 
+ // Windows normally inherits unmanaged variables without copying them
+@@ -221,6 +227,24 @@ fn audio_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
+     }
+ }
+ 
++const RDNA2_DEFAULTS: &[(&str, &str)] = &[
++    ("LARP_ALIAS_TILED", "1"),
++    ("LARP_PRESENT_MAX_INFLIGHT", "2"),
++    ("LARP_RT_SCOPED_BARRIERS", "1"),
++    ("LARP_COPY_SLAB_BUDGET", "1"),
++    ("LARP_RESIDENCY_IDLE_LOW", "1"),
++    ("LARP_ARENA_KEEP", "512"),
++];
++
++fn rdna2_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
++    for &(key, value) in RDNA2_DEFAULTS {
++        let configured = child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key));
++        if !configured && !inherited(key) {
++            child.env(key, value);
++        }
++    }
++}
++
+ #[test]
+ fn audio_defaults_fill_only_unset_fields() {
+     use std::ffi::OsStr;
+@@ -251,6 +275,7 @@ fn build_for_adapter(
+         warp,
+         display,
+         nvidia_arch,
++        amd_arch,
+     } = adapter;
+     let paths = &config.paths;
+     config::validate_runner_target(&paths.larp_exe)?;
+@@ -543,6 +568,11 @@ fn build_for_adapter(
+             ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
+         });
+     }
++    if kind == Kind::Play && amd_arch().as_deref() == Some("rdna2") {
++        rdna2_defaults(&mut child, |key| {
++            ctx.inherited(key).is_some() || (cfg!(windows) && std::env::var_os(key).is_some())
++        });
++    }
+     if launch.weather_fix {
+         child.env("LARP_WEATHER_FIX", "1");
+     }
+@@ -639,3 +669,91 @@ mod sdl_switch_tests {
+         }
+     }
+ }
++
++#[cfg(all(windows, test))]
++mod rdna2_defaults_tests {
++    use super::*;
++
++    fn test_config(temp: &tempfile::TempDir, root: &Path) -> Config {
++        let game = temp.path().join("game");
++        fs::create_dir_all(&game).unwrap();
++        fs::write(game.join(GAME_EXE), b"exe").unwrap();
++        Config {
++            paths: config::Paths {
++                game_dir: game,
++                larp_exe: root.join("vodka.exe"),
++                data_dir: temp.path().join("data"),
++                cache_dir: temp.path().join("cache"),
++                ..Default::default()
++            },
++            ..Default::default()
++        }
++    }
++
++    fn build_with_amd(config: &Config, root: &Path, kind: Kind, amd_arch: fn() -> Option<String>) -> Command {
++        build_for_adapter(
++            &LaunchContext,
++            config,
++            root,
++            kind,
++            true,
++            LaunchAdapter {
++                warp: None,
++                display: None,
++                nvidia_arch: || None,
++                amd_arch,
++            },
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn rdna2_defaults_apply_only_on_rdna2_play() {
++        use std::ffi::OsStr;
++        let temp = tempfile::tempdir().unwrap();
++        let root = temp.path().join("launcher");
++        let config = test_config(&temp, &root);
++
++        let play_rdna2 = build_with_amd(&config, &root, Kind::Play, || Some("rdna2".into()));
++        let envs: std::collections::BTreeMap<_, _> = play_rdna2.get_envs().collect();
++        for &(key, value) in RDNA2_DEFAULTS {
++            assert_eq!(envs.get(OsStr::new(key)).copied().flatten(), Some(OsStr::new(value)), "missing {key}");
++        }
++
++        let shaders_rdna2 = build_with_amd(&config, &root, Kind::Shaders, || Some("rdna2".into()));
++        for &(key, _) in RDNA2_DEFAULTS {
++            assert!(
++                !shaders_rdna2.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)),
++                "{key} must not be set for Shaders"
++            );
++        }
++
++        for arch in [
++            (|| Some("rdna3".into())) as fn() -> Option<String>,
++            || None,
++        ] {
++            let child = build_with_amd(&config, &root, Kind::Play, arch);
++            for &(key, _) in RDNA2_DEFAULTS {
++                assert!(
++                    !child.get_envs().any(|(name, _)| name.eq_ignore_ascii_case(key)),
++                    "{key} must not be set on non-rdna2"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn rdna2_defaults_respect_explicit_and_inherited_overrides() {
++        use std::ffi::OsStr;
++        let mut child = Command::new("fixture");
++        child.env("LARP_ALIAS_TILED", "0");
++        rdna2_defaults(&mut child, |key| key.eq_ignore_ascii_case("LARP_ARENA_KEEP"));
++        let envs: std::collections::BTreeMap<_, _> = child.get_envs().collect();
++        assert_eq!(envs[OsStr::new("LARP_ALIAS_TILED")], Some(OsStr::new("0")));
++        assert!(!envs.contains_key(OsStr::new("LARP_ARENA_KEEP")));
++        assert_eq!(envs[OsStr::new("LARP_PRESENT_MAX_INFLIGHT")], Some(OsStr::new("2")));
++        assert_eq!(envs[OsStr::new("LARP_RT_SCOPED_BARRIERS")], Some(OsStr::new("1")));
++        assert_eq!(envs[OsStr::new("LARP_COPY_SLAB_BUDGET")], Some(OsStr::new("1")));
++        assert_eq!(envs[OsStr::new("LARP_RESIDENCY_IDLE_LOW")], Some(OsStr::new("1")));
++    }
++}
+-- 
+2.54.0.windows.1
+

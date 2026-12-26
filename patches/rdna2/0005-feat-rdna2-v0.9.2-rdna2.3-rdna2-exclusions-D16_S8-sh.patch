@@ -1,0 +1,432 @@
+From 1f541724b264ae345ea93589799c6af504263df3 Mon Sep 17 00:00:00 2001
+From: HIIkatsu <HIIkatsu@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:57:07 +0300
+Subject: [PATCH 5/5] feat(rdna2): v0.9.2-rdna2.3 - rdna2-exclusions, D16_S8
+ shadow bias, XeLL sleep opt-in, FedHeap HIGH residency, FSR version hook
+
+---
+ crates/larp-gpu/src/ffx.rs                    | 15 ++++
+ crates/larp-gpu/src/fsr.rs                    | 75 ++++++++++++++++++-
+ crates/larp-gpu/src/host.rs                   |  2 +
+ crates/larp-gpu/src/pipeline/host.rs          | 61 ++++++++++++++-
+ crates/larp-gpu/src/residency.rs              | 23 ++++++
+ crates/larp-gpu/src/xefg.rs                   | 17 +++++
+ crates/larp-shader/src/emit/mod.rs            | 25 +++++++
+ launcher/src-tauri/src/process/environment.rs |  2 +
+ 8 files changed, 218 insertions(+), 2 deletions(-)
+
+diff --git a/crates/larp-gpu/src/ffx.rs b/crates/larp-gpu/src/ffx.rs
+index 8eb3035..d4d1e18 100644
+--- a/crates/larp-gpu/src/ffx.rs
++++ b/crates/larp-gpu/src/ffx.rs
+@@ -26,6 +26,7 @@ pub const PARAMETER: u32 = 6;
+ /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
+ /// `ffx_framegeneration.h`).
+ pub const QUERY_GET_VERSIONS: u64 = 4;
++pub const OVERRIDE_VERSION: u64 = 5;
+ pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
+ pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
+ pub const CREATE_UPSCALE: u64 = 0x0001_0000;
+@@ -246,6 +247,20 @@ pub struct ProviderVersion {
+     pub name: *const u8,
+ }
+ 
++/// `ffxOverrideVersion`: chained to a creation description to pin an effect
++/// context to a specific runtime provider ID returned by [`versions`].
++#[repr(C)]
++#[derive(Debug, Clone, Copy)]
++pub struct OverrideVersion {
++    pub header: Header,
++    pub version_id: u64,
++}
++
++const _: () = {
++    assert!(std::mem::size_of::<OverrideVersion>() == 24);
++    assert!(std::mem::offset_of!(OverrideVersion, version_id) == 16);
++};
++
+ pub type Context = *mut c_void;
+ type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
+ type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 5e5ed0d..eb44abc 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -234,6 +234,28 @@ fn title_version(desc: *const u8) -> Option<u32> {
+     None
+ }
+ 
++/// Match a requested FSR provider version (e.g. `"3.1.6"` or `"3.1"`) against
++/// the runtime's [`ffx::versions`] list: exact match first, then dot-bounded
++/// prefix match so `"3.1"` matches `"3.1.6"` without matching `"3.10.0"`.
++fn match_version_id<'a>(versions: &'a [(u64, String)], wanted: &str) -> Option<(u64, &'a str)> {
++    let wanted = wanted.trim();
++    if wanted.is_empty() {
++        return None;
++    }
++    versions
++        .iter()
++        .find(|(_, name)| name.eq_ignore_ascii_case(wanted))
++        .or_else(|| {
++            versions.iter().find(|(_, name)| {
++                name.len() >= wanted.len()
++                    && name.is_char_boundary(wanted.len())
++                    && name[..wanted.len()].eq_ignore_ascii_case(wanted)
++                    && name[wanted.len()..].starts_with('.')
++            })
++        })
++        .map(|(id, name)| (*id, name.as_str()))
++}
++
+ /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
+ /// flags and sizes, its version description, the host device's backend in
+ /// place of its console's, and a message callback of ours (the title gives
+@@ -259,7 +281,40 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
+     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
+     let version = title_version(desc);
+     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+-    if version.is_some() {
++    let mut override_desc = match std::env::var("LARP_FSR_VERSION").ok().as_deref().map(str::trim).filter(|s| !s.is_empty()) {
++        Some(wanted) => {
++            let available = ffx::versions(ffx::CREATE_UPSCALE);
++            match match_version_id(&available, wanted) {
++                Some((id, name)) => {
++                    tracing::info!(
++                        wanted,
++                        version = name,
++                        id,
++                        "FSR: overriding upscaler provider version (LARP_FSR_VERSION)"
++                    );
++                    Some(ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id })
++                }
++                None => {
++                    let names: Vec<&str> = available.iter().map(|(_, n)| n.as_str()).collect();
++                    tracing::warn!(
++                        wanted,
++                        available = ?names,
++                        "FSR: LARP_FSR_VERSION did not match any available provider; keeping default"
++                    );
++                    None
++                }
++            }
++        }
++        None => None,
++    };
++    if let Some(ov) = override_desc.as_mut() {
++        if version.is_some() {
++            version_desc.header.next = &mut ov.header;
++            backend.header.next = &mut version_desc.header;
++        } else {
++            backend.header.next = &mut ov.header;
++        }
++    } else if version.is_some() {
+         backend.header.next = &mut version_desc.header;
+     }
+     let mut create = CreateUpscale {
+@@ -597,6 +652,24 @@ mod dispatch_tests {
+         assert!(source[..mark].contains("list.flush_pending_barriers()"));
+     }
+ 
++    #[test]
++    fn match_version_id_prefers_exact_then_dot_bounded_prefix() {
++        let available = vec![
++            (100, "4.1.2".to_owned()),
++            (200, "3.10.0".to_owned()),
++            (300, "3.1.6".to_owned()),
++            (400, "2.3.4".to_owned()),
++        ];
++        assert_eq!(match_version_id(&available, "3.1.6"), Some((300, "3.1.6")));
++        assert_eq!(match_version_id(&available, " 3.1 "), Some((300, "3.1.6")));
++        assert_eq!(match_version_id(&available, "3.10"), Some((200, "3.10.0")));
++        assert_eq!(match_version_id(&available, "2"), Some((400, "2.3.4")));
++        assert_eq!(match_version_id(&available, "4.2"), None);
++        assert_eq!(match_version_id(&available, ""), None);
++        assert_eq!(std::mem::size_of::<ffx::OverrideVersion>(), 24);
++        assert_eq!(std::mem::offset_of!(ffx::OverrideVersion, version_id), 16);
++    }
++
+     #[test]
+     fn unresolved_optional_inputs_and_untracked_resources_are_never_moved() {
+         let mut moved = Vec::new();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6c44738..cab56d9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -24347,6 +24347,7 @@ impl Host {
+             }
+         };
+         crate::hostmem::heap(pool, &heap);
++        crate::residency::title_heap(&self.device, &heap);
+         let buffer = self.uav_buffer_from(&heap, 0, size)?;
+         note_buffer("unordered access, over a heap of its own", &buffer, size);
+         Some((buffer, heap))
+@@ -24396,6 +24397,7 @@ impl Host {
+             return None;
+         }
+         crate::hostmem::heap(pool, &heap);
++        crate::residency::title_heap(&self.device, &heap);
+         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
+         Some((buffer, heap, data.cast()))
+     }
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 3be1a9c..408b537 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -32,6 +32,9 @@ pub(crate) struct GraphicsState {
+     blend: D3D12_BLEND_DESC,
+     sample_mask: u32,
+     rasterizer: D3D12_RASTERIZER_DESC,
++    /// The depth bias as the title gave it, and whether its depth format is `D16_S8` (`scale_bias`).
++    title_bias: i32,
++    d16: bool,
+     depth: D3D12_DEPTH_STENCIL_DESC,
+     depth_bounds: bool,
+     /// Input elements, their names pointing into `names`.
+@@ -76,6 +79,8 @@ impl Default for GraphicsState {
+                 DepthClipEnable: true.into(),
+                 ..Default::default()
+             },
++            title_bias: 0,
++            d16: false,
+             depth: D3D12_DEPTH_STENCIL_DESC {
+                 DepthEnable: true.into(),
+                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+@@ -102,7 +107,36 @@ impl Default for GraphicsState {
+     }
+ }
+ 
++/// The title's 16-bit depth with stencil, hosted as `D24_UNORM_S8_UINT` (`crate::resource::pc_format`).
++const D16_S8: u32 = 118;
++
++/// A title bias step is 256 host steps where 16-bit depth is hosted as 24-bit depth.
++fn d16_bias(bias: i32) -> i32 {
++    bias.saturating_mul(256)
++}
++
++/// `LARP_D16_BIAS`: on unless `0` or `off`. Without it, shadows drawn to `D16_S8` get 1/256 of
++/// the title's bias and shade themselves in rings/stripes (Beer via larp-more-better v0.8.1).
++fn d16_bias_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        !matches!(
++            std::env::var("LARP_D16_BIAS").ok().as_deref().map(str::trim),
++            Some("0" | "off" | "false" | "no")
++        )
++    })
++}
++
+ impl GraphicsState {
++    /// Sets the host's depth bias; the rasterizer and depth format may arrive in either order.
++    fn scale_bias(&mut self) {
++        self.rasterizer.DepthBias = if self.d16 && d16_bias_on() {
++            d16_bias(self.title_bias)
++        } else {
++            self.title_bias
++        };
++    }
++
+     /// Whether this pipeline draws depth-tested color world geometry that is
+     /// safe to compile asynchronously on background workers while skipping
+     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
+@@ -211,7 +245,11 @@ impl GraphicsState {
+             match kind {
+                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
+                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
+-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
++                10 => {
++                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
++                    self.title_bias = self.rasterizer.DepthBias;
++                    self.scale_bias();
++                }
+                 11 => {
+                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
+                     self.depth_bounds = false;
+@@ -273,7 +311,9 @@ impl GraphicsState {
+                 }
+                 16 => {
+                     let f = data.cast::<u32>().read_unaligned();
++                    self.d16 = f == D16_S8;
+                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
++                    self.scale_bias();
+                 }
+                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
+                 _ => return false,
+@@ -4051,4 +4091,23 @@ pub(super) mod tests {
+         };
+         assert_ne!(k1, k14);
+     }
++
++    #[test]
++    fn d16_s8_depth_bias_scales_in_either_subobject_order_and_saturates() {
++        assert_eq!(d16_bias(0), 0);
++        assert_eq!(d16_bias(3), 768);
++        assert_eq!(d16_bias(-4), -1024);
++        assert_eq!(d16_bias(i32::MAX), i32::MAX);
++        assert_eq!(d16_bias(i32::MIN), i32::MIN);
++
++        let mut a = GraphicsState::default();
++        a.title_bias = -2;
++        a.d16 = true;
++        a.scale_bias();
++        assert_eq!(a.rasterizer.DepthBias, -512);
++
++        a.d16 = false;
++        a.scale_bias();
++        assert_eq!(a.rasterizer.DepthBias, -2);
++    }
+ }
+diff --git a/crates/larp-gpu/src/residency.rs b/crates/larp-gpu/src/residency.rs
+index 3887a90..c46bb99 100644
+--- a/crates/larp-gpu/src/residency.rs
++++ b/crates/larp-gpu/src/residency.rs
+@@ -109,6 +109,21 @@ pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bo
+     priority(device, heap, name, heap_class(active), first);
+ }
+ 
++/// The card's copy of the title's graphics heap (`FedHeap`, ~174 MiB):
++/// every frame's shaders read it, but at default priority WDDM can move it to
++/// system RAM when a nearly full 8 GB card allocates a new HIGH heap.
++/// Ported from vodka-continued `d4c75bad` / Darner PR #1180 by Baphomet (GPL-3.0-or-later).
++/// `LARP_RESIDENCY_TITLE_HEAP=0` leaves it at default priority.
++pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
++    static FIRST: std::sync::Once = std::sync::Once::new();
++    let on = title_heap_wanted(priority_enabled(), crate::enabled_by_default("LARP_RESIDENCY_TITLE_HEAP"));
++    priority(device, heap, "TitleHeap", on.then_some(D3D12_RESIDENCY_PRIORITY_HIGH), &FIRST);
++}
++
++fn title_heap_wanted(all: bool, own: bool) -> bool {
++    all && own
++}
++
+ fn prioritize_committed(budget: Option<u64>, sharing: impl FnOnce() -> bool) -> bool {
+     budget.is_some_and(|b| b != 0) && !sharing()
+ }
+@@ -431,4 +446,12 @@ mod tests {
+         assert_eq!(timing[T_CPU_WAIT_US].load(Ordering::Relaxed), 5300);
+         assert_eq!(charges, [(crate::host::HITCH_RESIDENCY, 5000), (crate::host::HITCH_RESIDENCY, 300)]);
+     }
++
++    #[test]
++    fn title_heap_priority_requires_both_switches() {
++        assert!(title_heap_wanted(true, true));
++        assert!(!title_heap_wanted(true, false));
++        assert!(!title_heap_wanted(false, true));
++        assert!(!title_heap_wanted(false, false));
++    }
+ }
+diff --git a/crates/larp-gpu/src/xefg.rs b/crates/larp-gpu/src/xefg.rs
+index 8b1cda1..e4e01c1 100644
+--- a/crates/larp-gpu/src/xefg.rs
++++ b/crates/larp-gpu/src/xefg.rs
+@@ -699,8 +699,25 @@ fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
+     slept.replace(id) != Some(id)
+ }
+ 
++/// Opt-in flag for calling `xellSleep` (`LARP_XELL_SLEEP=1|on|true`).
++/// Defaults to `false` because on AMD GPUs `libxell.dll`'s sleep can enter a
++/// 120-132 ms feedback-loop stutter collapse after transient hitches or frame
++/// caps (ported from Tequila v3.1.1), while `xellSetSleepMode` and all 6 XeLL
++/// markers remain active for XeSS frame generation.
++fn xell_sleep_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_XELL_SLEEP")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
++    })
++}
++
+ /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
+ fn sleep(api: &Api, r: &mut Running) {
++    if !xell_sleep_enabled() {
++        return;
++    }
+     if claim_sleep(&mut r.slept, r.id) {
+         let started = std::time::Instant::now();
+         // SAFETY: a live XeLL context.
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index b965bbc..56b7fbc 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -885,6 +885,8 @@ enum KillsGoOn {
+     ByHost,
+     /// Keep the host policy except on five reported AMD driver hangs.
+     RdnaExclusions,
++    /// Enable on AMD including RDNA 2 (RX 6000), while still excluding the five reported hangs.
++    Rdna2Exclusions,
+     /// `0`, `off`, `none`, `false`, `no`.
+     None,
+     /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
+@@ -951,6 +953,9 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+     if word == "rdna-exclusions" {
+         return (KillsGoOn::RdnaExclusions, Vec::new());
+     }
++    if word == "rdna2-exclusions" {
++        return (KillsGoOn::Rdna2Exclusions, Vec::new());
++    }
+     if KILLS_GO_ON_NONE.contains(&word.as_str()) {
+         return (KillsGoOn::None, Vec::new());
+     }
+@@ -1018,6 +1023,7 @@ impl KillsGoOn {
+         match self {
+             KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
+             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
++            KillsGoOn::Rdna2Exclusions => !RDNA_DISCARD_PROGRAMS.contains(&hash),
+             KillsGoOn::None => false,
+             KillsGoOn::All => true,
+             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+@@ -1038,6 +1044,7 @@ impl KillsGoOn {
+                 format!("all-but:{list}")
+             }),
+             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
++            KillsGoOn::Rdna2Exclusions => Some("rdna2-exclusions".to_owned()),
+             KillsGoOn::None => None,
+             KillsGoOn::All => Some("all".to_owned()),
+             KillsGoOn::Named(named) => {
+@@ -2267,6 +2274,24 @@ mod kills_go_on_tests {
+         assert_eq!(kills_go_on_key_of(true, &policy, true, false), None);
+     }
+ 
++    #[test]
++    fn rdna2_exclusions_enables_on_rdna2_except_the_five_hang_hashes() {
++        let (policy, unread) = read_kills_go_on(Some(" RDNA2-exclusions "));
++        assert!(unread.is_empty());
++        assert_eq!(policy, KillsGoOn::Rdna2Exclusions);
++        for hash in super::RDNA_DISCARD_PROGRAMS {
++            assert!(!kills_go_on_takes(&policy, true, false, hash));
++            assert!(!kills_go_on_takes(&policy, true, true, hash));
++        }
++        let other = A + 1;
++        assert!(kills_go_on_takes(&policy, true, false, other));
++        assert!(kills_go_on_takes(&policy, true, true, other));
++        assert!(!kills_go_on_takes(&policy, false, false, other));
++        assert_eq!(kills_go_on_key_of(true, &policy, true, false).as_deref(), Some("rdna2-exclusions"));
++        assert_eq!(kills_go_on_key_of(false, &policy, true, false), None);
++        assert_eq!(kills_go_on_key_of(true, &policy, false, false), None);
++    }
++
+     /// `LARP_KILLS_GO_ON` unset takes every program on an AMD host (but an RX 6000 one), and
+     /// the cache keys `all` there. `0` and its other words take none and are in no key, so a
+     /// run with them is translated as before the form. A list takes the programs it names.
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index 462f87c..0764f24 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -234,6 +234,7 @@ const RDNA2_DEFAULTS: &[(&str, &str)] = &[
+     ("LARP_COPY_SLAB_BUDGET", "1"),
+     ("LARP_RESIDENCY_IDLE_LOW", "1"),
+     ("LARP_ARENA_KEEP", "512"),
++    ("LARP_KILLS_GO_ON", "rdna2-exclusions"),
+ ];
+ 
+ fn rdna2_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
+@@ -755,5 +756,6 @@ mod rdna2_defaults_tests {
+         assert_eq!(envs[OsStr::new("LARP_RT_SCOPED_BARRIERS")], Some(OsStr::new("1")));
+         assert_eq!(envs[OsStr::new("LARP_COPY_SLAB_BUDGET")], Some(OsStr::new("1")));
+         assert_eq!(envs[OsStr::new("LARP_RESIDENCY_IDLE_LOW")], Some(OsStr::new("1")));
++        assert_eq!(envs[OsStr::new("LARP_KILLS_GO_ON")], Some(OsStr::new("rdna2-exclusions")));
+     }
+ }
+-- 
+2.54.0.windows.1
+

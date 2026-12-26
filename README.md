@@ -1,190 +1,96 @@
-<div align="center">
+# VODKA-RDNA2 (`v0.9.2-rdna2.3`)
 
-# VODKA-RDNA2 (`v0.9.2-rdna2.1`)
+Optimized AMD RDNA 2 (`RX 6000` / `gfx1032`) fork of **VODKA v0.9.2** (`330ec3044bb28214297d22537148ecd81efd78fd`).
+Built and measured on a **Ryzen 5 5600 · Radeon RX 6600 8 GB · 32 GB DDR4 · Windows 11 · Adrenalin 26.12.1 (ReBAR OFF) · 1920x1080**.
 
-**VRAM/RAM leak fixes, tighter ray-tracing slab pooling, and RDNA 2 / 8 GB stability tuning on top of VODKA v0.9.2 (`330ec304`).**
+> **Just replace the executables and click Play — no `.cmd` or `.ps1` wrapper scripts required.**  
+> All 7 verified RDNA 2 defaults are baked directly into `vodka-launcher.exe`, and automatic update overwrites are disabled so your custom build stays intact.
 
-[English](README.md) | [Русский](README.ru.md) | [Release Notes](RELEASE_NOTES.md)
-
-![Base](https://img.shields.io/badge/base-VODKA%20v0.9.2%20(330ec304)-2563eb)
-![Target](https://img.shields.io/badge/GPU-AMD%20RDNA%202%20%2F%20RX%206600%208%20GB-ed1c24)
-![Platform](https://img.shields.io/badge/OS-Windows%2011%20x64-0078d4)
-![Rust](https://img.shields.io/badge/rustc-1.98.1%20(LTO%20thin)-dea584)
-![License](https://img.shields.io/badge/license-GPL--3.0-16a34a)
-
-</div>
-
-> **Modified fork notice (GPLv3):** This repository contains a modified fork of VODKA v0.9.2 (`330ec3044bb28214297d22537148ecd81efd78fd`). No game assets, saves, shader/dstorage caches, third-party mods, or proprietary SDK DLLs (`xess/`, `fsr/`, `D3D12/`) are distributed here.
+[Русская версия → README.ru.md](README.ru.md) · [Release Notes → RELEASE_NOTES.md](RELEASE_NOTES.md) · [Upstream README → README.upstream.md](README.upstream.md)
 
 ---
 
-## Measured Results (RX 6600 8 GB, Real Gameplay Sessions)
+## Real-World Results (RX 6600 8 GB, 1920x1080)
 
-All numbers below come from live `launcher.log` telemetry on the same PC (Ryzen 5 5600, RX 6600 8 GB, ReBAR OFF / `BAR0 = 256 MiB`, 1080p FSR Quality, XeSS FG 2x, Real Brands VI `mods/` 1.04 GiB):
+### 1. Memory Leak & Night-Drop Progression
 
-- **Night Vice City native FPS:** `5-12` -> **`24.6-26.3 FPS`** (**`49-53 FPS` with XeSS FG 2x**)
-- **Hitches:** `23,050` -> **`292`** (**`322/min` -> `9.1/min`**, **-93.9%/min vs R1**, **-79.3% vs S4**)
-- **Time at/over VRAM budget:** `91.5%` -> **`9.5%`** (**-83.8% vs S4**)
-- **Peak `card_mb`:** `8,105 MB` -> **`7,126 MB`** (**-979 MB vs S3**, **-646 MB vs R1**)
-- **`RayTracing` pool end:** `859 MB` -> **`419 MB`** (**-51% vs S3**); **`Textures` max:** `1,173 MB` -> **`933 MB`** (**-240 MB**)
-- **`rt_unleased` peak:** `242 MB (74.2%)` -> **`115 MB (38.8%)`** (R2 S6; `121 MB` in S7)
-- **`compact_unread%`:** `47.8%` -> **`21.3%`** (**-55.4%**); **`unread_zero_or_bad`:** `1,133` -> **`89`** (**-92.1%**)
-- **Stability:** zero `ERROR`, zero `freeze`, zero `refused`/`window_refused`, zero visual artifacts.
+| Build / Session | Duration | Native FPS (avg / min) | Hitches/min | `card_mb` (max / end) | `at_budget` | `AliasPool` |
+|---|---|---:|---:|---:|---:|---:|
+| **Stock VODKA v0.9.2** (`S3`) | 71.5 min | `23.4 → 11.2` *(5–12 night VC)* | `322.0` | `8105` | **`91.5%`** | `1514 MB` |
+| **Stock v0.9.2** (`S4`) | 22.7 min | `23.6 / 14.5` | `43.9` | `7572 / 7369` | `58.6%` | `1514 MB` |
+| **Round 1** (`266cd41`) | 37.3 min | `21.8 / 12.2` | `149.7` | — | — | — |
+| **Round 2** (`157e7b3`) | 12.7 min | `19.1 / 10.3` | — | *(rt_unleased 242 → 115 MB)* | — | — |
+| **Phase 2** (`S7`, `rt_local_shadows=low`) | 32.1 min | **`26.0 / 15.8`** *(24.6–26.3 night VC)* | `9.1` | `7126 / 6742` | `9.5%` | — |
+| **Long Night Session** (`S8`, full textures + med) | 34.4 min | **`26.0 / 18.8`** *(p50 25.7, 51 FG)* | **`3.4`** (`-98.9%`) | `7208 / 7013` | — | `1525 MB` |
+| **Baked Launcher `S9`** (`Ultra Quality`, `LARP_ALIAS_TILED=1`) | 6.1 min | **`25.1 / 20.5`** *(0 hitches 3–6m)* | **`2.5`** | **`6466 / 6167`** | **`0.0%`** | **`581 MB (-944 MB)`** |
 
-### Session Comparison
+### 2. Morning & Daylight A/B Matrix (v0.9.2-rdna2.2, `>2000 draws/frame`)
 
-| Metric | Stock S3 (71.5m) | Stock S4 (22.7m) | R1 S5 (37.3m) | R2 S6 (12.7m) | Phase 2 S7 (32.1m) | Delta vs S4 / R1 |
-|---|---:|---:|---:|---:|---:|---:|
-| Avg FPS / Min FPS | 23.4 -> 11.2 -> 12.8 | 23.6 / 14.5 | 21.8 / 12.2 | 19.1 / 10.3 | **26.0 / 15.8** | **+10.2% / +19.3%** |
-| Controlled `6k-7.5k` draws FPS | 23.4 -> 11.2 | 21.8 (n=57) | 18.7 (n=109) | 18.4 (n=54) | **23.9 (n=88)** | **+9.6% / +27.8%** |
-| `gpu_ms` / `prep_ms` (fps line) | 1.8 -> 27.0 / - | 4.2 / 2.6 | 5.1 / 3.2 | 3.4 / 3.9 | **2.8 / 3.1** | gpu **-33% / -45%** |
-| Hitches (`n` / per min) | 23,050 (322.5/m) | 999 (43.9/m) | 5,588 (149.7/m) | 3,287 (258.4/m) | **292 (9.1/m)** | **-79.3% / -93.9%/m** |
-| Hitch `present_ms` / `gpu_wait_ms` | 51.2 / 18.9 | 28.6 / 10.3 | 43.5 / 13.5 | 56.1 / 4.3 | **28.0 / 6.6** | pres **-35.6%** vs R1 |
-| `present >= 50% dt` share | 83.7% | 38.9% | 79.2% | 81.0% | **33.6%** | **-57.6%** vs R1 |
-| `card_mb` med / max / end | - / 8,105 / 7,613 | 7,101 / 7,572 / 7,369 | 6,935 / 7,772 / 7,569 | 7,159 / 7,717 / 7,156 | **6,678 / 7,126 / 6,742** | max **-446 / -646 MB** |
-| `at_budget%` | 91.5% | 58.6% | 42.9% | 78.4% | **9.5%** | **-83.8% / -77.9%** |
-| `AliasPool` (MB) | 1,514 -> 1,351 | 1,514 | 1,514 | 1,514 | **1,433** | -81 MB (see below) |
-| `RayTracing` max / end (MB) | 1,052 / 859 | 718 / 628 | 906 / 815 | 835 / 463 | **804 / 419** | end **-33% / -49%** |
-| `Textures` max (MB) | 1,173 | 1,149 | 1,172 | 1,141 | **933** | **-216 / -239 MB** |
-| `rt_unleased` max / end (MB) | 237 / - | 136 / 50 (47.2%) | 242 / 57 (74.2%) | **115 / 50 (38.8%)** | 121 / 88 (53.8%) | **-50%** max vs R1 |
-| `rt_pos_unused` max / end (MB) | 69 / - | 62 / 49 | **37 / 14** | 73 / 11 | 43 / 19 | **-31%** vs S4 |
-| `compact_unread%` | 47.4% | 47.7% | 47.8% | 29.0% | **21.3%** | **-55.4%** |
-| `unread_zero_or_bad` | n/a | n/a | 1,133 | 657 | **89** | **-92.1%** vs R1 |
-
-```mermaid
-xychart-beta
-    title "Hitches per Minute (Lower is Better)"
-    x-axis ["Stock S3", "Stock S4", "R1 S5", "R2 S6", "Phase 2 S7"]
-    y-axis "Hitches / min" 0 --> 350
-    bar [322.5, 43.9, 149.7, 258.4, 9.1]
-```
-
-```mermaid
-xychart-beta
-    title "Peak card_mb vs Time At/Over VRAM Budget"
-    x-axis ["Stock S3", "Stock S4", "R1 S5", "R2 S6", "Phase 2 S7"]
-    y-axis "Peak card_mb (MB)" 6500 --> 8200
-    bar [8105, 7572, 7772, 7717, 7126]
-```
-
-> **Note on S7 conditions:** R1 S5 and R2 S6 were pure binary A/B tests with `settings.ini` untouched (`rt_local_shadows=medium`, `grass_lod=1`, `tex_lod_scale_*` inflated). S7 applied the recommended `settings.ini` + `streamBudget=2560` + `keptMipsMb=128` on top of R2 (`154306e`).
+| Run | Setup | Native FPS | Frame ms | `gpu_w` (fence) | Draws | Hitch/m | `card_mb` avg/max | `over_target` | `Geometry` | Visual Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **R1** | `FSR 4.1.2` + `XeSS FG 2x` (baked defaults) | **25.92** | `38.80` | `0.79` | `5357` | `1.4` | `5719 / 6060` | **`0.0%`** | `467 / 580` | Clean anchor |
+| **R2** | `FSR 3.1.6` + `VSB` + `PRELUDE` | `25.83` | `38.87` | `1.58` | `5157` | `1.5` | `6077 / 6139` | `0.5%` | `583 / 624` | Mushier foliage, shimmer — **keep 4.1.2** |
+| **R3 cold** | `4.1.2` + `KGO=all` + `next` (first compile) | `23.82` | `42.29` | `1.33` | `5903` | `4.2` | `6230 / 6452` | `13.9%` | `629 / 814` | **Tree-crown 90° outlines fixed** |
+| **R3 warm** | 52 min night VC (`KGO=all` + `lod=0.75`) | `22.22` | `45.80` | `7.54` | `5317` | `10.9` | `6425 / 6787` | `75.6%` | `777 / 916` | Zero leaks; `pipelines=22.7k`, `ram=8 GB` |
+| **A** | `no-prelude`, `lod_scale=0.75`, `soft`, `RCAS 0.3` | `23.72` | `42.40` | `3.52` | `7089` | `5.0` | `6363 / 6667` | `31.2%` | `691 / 750` | `lod=0.75` too heavy |
+| **B** | **Default `lod_scale`**, `soft`, `RCAS 0.3`, `XeSS FG` | **25.06** | **`40.11`** | **`0.70`** | **`5601`** | `4.7` | **`6116 / 6199`** | **`1.3%`** | **`598 / 652`** | **Best balance (`+1.34 FPS`, `-21% draws`)** |
+| **C** | `FG = fsr` (`3.1.6`) instead of `xess` | `24.59` | `40.80` | `3.76` | `4785` | **`19.7`** | `5987 / 6216` | `0.4%` | `489 / 586` | 4× hitches, jagged pacing — **keep XeSS FG** |
 
 ---
 
-## What Was Not Even Enabled Yet
+## What Changed in `v0.9.2-rdna2.3` (Since `v0.9.2-rdna2.1`)
 
-In Phase 2 S7, PowerShell 5.1 `Start-Process` prevented three optional tuning env vars from reaching `vodka.exe`:
+### Verified Live & Baked Into `vodka-launcher.exe` (`RDNA2_DEFAULTS`)
+All 7 flags apply automatically on RDNA 2 (`Kind::Play && amd_arch == "rdna2"`) and still respect explicit user env overrides:
 
-- **`LARP_ALIAS_TILED=1`** did **not** apply (`launcher.log` showed `LARP_ALIAS_OVERLAP_LIMIT on=true` and `AliasPool = 1,433 MB` while the title's actual pages were only **`273 MB`** across 644 members). Properly enabling tiled aliasing on RX 6600 can drop `AliasPool` from `1,433 MB` toward `~350-550 MB`, putting peak `card_mb` below `target_mb` (`6,342 MB`).
-- **`LARP_COPY_SLAB_BUDGET=1`** logged `on=false`.
-- **`LARP_RESIDENCY_IDLE_LOW=1`** logged `idle_lowered=0 idle_raised=0`.
+- `LARP_ALIAS_TILED=1` — cuts `AliasPool` from `1525 MB` to **`581 MB (-944 MB)`** on AMD.
+- `LARP_PRESENT_MAX_INFLIGHT=2` — prevents unbounded XeSS FG queue growth.
+- `LARP_RT_SCOPED_BARRIERS=1` — narrows RT UAV barriers without shader recompilation.
+- `LARP_COPY_SLAB_BUDGET=1` — gates copy slab growth on live card VRAM budget.
+- `LARP_RESIDENCY_IDLE_LOW=1` — lowers residency priority on idle heaps.
+- `LARP_ARENA_KEEP=512` — caps retained arena slack.
+- `LARP_KILLS_GO_ON=rdna2-exclusions` — **new safe RDNA 2 mode** (`emit/mod.rs`) that fixes the 90° stair-stepped tree-crown outlines (`larp #3027`) **while excluding the 5 known `RDNA_DISCARD_PROGRAMS` hang hashes** (unlike upstream `rdna-exclusions`, which is a silent no-op on RDNA 2!).
 
-`launch-vodka-phase2.ps1` fixes env propagation by launching `vodka-launcher.exe` via `System.Diagnostics.ProcessStartInfo` with `UseShellExecute = $false`.
+### Other Improvements in `v0.9.2-rdna2.3`
+- **First-person FOV slider up to `140°`** (previously capped at `120°`, dynamically exposed in launcher `Settings → Game → Camera`). *(Verified in `56f1f9c`.)*
+- **`LARP_FSR_VERSION` override hook** (`ffx.rs` + `fsr.rs`, verified live with `runs="3.1.6"`). Default stays **`FSR 4.1.2`** (INT8 ML), which won both quality and FPS vs `3.1.6`.
+- **Newly ported fixes from community forks** *(unit-tested & compiled clean; queued for live evening verification)*:
+  - **`LARP_D16_BIAS`** (`pipeline/host.rs`, from `vodka-rdna` `c4ef4b58` / Beer): scales `DepthBias ×256` for `D16_S8` shadows hosted as `D24_UNORM_S8_UINT` to eliminate shadow-ring/stripe self-shadowing in dark areas (opt-out `=0`).
+  - **`LARP_XELL_SLEEP` default-off** (`xefg.rs`, from `neon-agi/tequila` `6fd0212d`): skips `xellSleep` by default (keeping `xellSetSleepMode` + all 6 markers) to avoid 120–132 ms AMD `libxell.dll` stutter collapses under `XeSS FG 2x` + `cap=40` (opt-in `=1`).
+  - **`LARP_RESIDENCY_TITLE_HEAP`** (`host.rs` + `residency.rs`, from `vodka-continued` `d4c75bad` / Darner PR #1180): pins the `174 MB` `FedHeap` at `HIGH` priority so WDDM never evicts it to RAM when an 8 GB card fills up (opt-out `=0`).
 
----
-
-## Root Causes & Code Fixes
-
-| Commit | Files | Root Cause | Fix |
-|---|---|---|---|
-| `5279db0` | `crates/larp-gpu/src/rt.rs`, `regions.rs`, `wcheap.rs` | `SLOTS` / `OFF_SLOTS` never pruned released `regions::owned` staging slot VAs, leaking `Arc<PostBuild>`. | Return released `(start, end)` from `regions::untake` and prune matching ranges in `rt::slots_released()` outside the lock. |
-| `5279db0` | `crates/larp-gpu/src/rt.rs`, `heaps.rs` | Tight 2 MiB regular RT slabs shared 4 MiB `CardTilesFixed` heaps with 64 KiB block tiles and 1 MiB position chunks; `POOL_CHUNK` (1 MiB) pinned excess slack. | Isolate tight regular RT slabs from `CardTilesFixed`, shrink `POOL_CHUNK` to 256 KiB on tight VRAM (`rt_pos_unused` cut from 62/49 MB to 37/14 MB in R1). |
-| `5279db0` | `crates/larp-gpu/src/rt.rs`, `cardmem.rs` | `rt::memory()` reported only prebuilt compaction counters (`0/0` on RDNA 2) and hid why ~47.8% of title compactions fell back to full-size clones. | Export `title_compacted_from`/`to` and split `compact_unread` into `unread_pending`, `unread_writers`, `unread_no_slot`, `unread_zero_or_bad`. Pool `<=64 KiB` `QueryStaging` buffers (max 4 / 256 KiB). |
-| `5279db0` | `crates/larp-gpu/src/memory.rs`, `host.rs` | Raw-address RT shader directory pinned up to 1,023 `Arc<Shadow>` copies with no idle sweep and skipped bumping `self.handed` on `give_back()`. | Bump `self.handed`, defer `host::retire` past `MEMORY` lock, add 1 Hz `memory::sweep()` (120 frames under pressure, 300 calm). Fix `SMALL_LISTS` `completed_leases` retaining finished `held: Vec<Arc<Shadow>>`. |
-| `5279db0` | `crates/larp-gpu/src/pager.rs`, `staging.rs`, `pieces.rs`, `texture.rs` | Static one-shot category scaling, 4x16 MiB idle staging arenas kept 5 s under pressure, un-trimmed 32 MiB `pieces` upload buffer, orphaned `THROUGH` alias staging buffers. | Add dynamic `pager::rescale_categories()` (64/128 MiB hysteresis), pressure-tight `staging::trim()` (1 arena / 1 s), `pieces::trim_upload()`, and `source` tracking in `texture::THROUGH`. |
-| `5279db0` | `apps/larp/src/mips.rs`, `crates/larp-gpu/src/pipeline/make.rs` | `VIEW_IMAGES` pushed duplicate `Box<[u8]>` copies without dedup; `PIPELINE_NAMES` never pruned dead `Weak<str>` entries. | Deduplicate `VIEW_IMAGES` by exact bytes with stable heap addresses (no UAF-risky removal); prune dead `Weak` entries in `PIPELINE_NAMES` at amortized 2x threshold. |
-| `154306e` | `crates/larp-gpu/src/rt.rs`, `heaps.rs`, `cardmem.rs` | 5 early `continue` paths skipped `access.release(job.dest)`; 2 MiB tight slabs pinned 242 MB unleased (74.2% empty) in R1; needed exact writer-block classification. | Release writer claims on all 5 paths; shrink tight regular RT slabs to **1 MiB** (`own` > 512 KiB), slashing `rt_unleased` 242 -> 115 MB (38.8%); add `uw_same_list`, `uw_cross_list`, `uw_max_writers`, `slots_pruned`; gate dead `take_stale_tables` behind `#[cfg(test)]`. |
-| *(launcher)* | `launcher/src-tauri/src/platform/mod.rs` | Stock Windows launcher auto-checked and offered updates that would overwrite the patched `vodka.exe`. | Set `UPDATES = false`, `update_mode = "manual"`, and reject `authorize_update()` on Windows for this custom build. |
-
----
-
-## Quick Start
-
-1. Keep your existing VODKA v0.9.2 install folder (do **not** delete `shader-replace/`, `D3D12/`, `fsr/`, `xess/`, or `SDL3.dll`).
-2. Back up your original `vodka.exe` and `vodka-launcher.exe`, then replace them with the patched binaries from this release.
-3. Copy `settings.ini.recommended` over `%APPDATA%\app.skuza.vodka\data\7952987A\settings.ini` (with the game closed). Key changes:
-   - `rt_local_shadows = low` (title builds **33 instance lists** above Low vs **1** at Low; `settings.rs:1705-1709`, restart required)
-   - Remove explicit `grass_lod = 1` (so `draw_scale = 50%` actually scales grass)
-   - Reset `tex_lod_scale_global` / `tex_lod_scale_mat_*` and `world_height_shadow_quality` to defaults
-   - `texture_sharpness = soft`
-   - Remove no-op `desired_fps = 60` and `graphics_quality_preset = 1`
-   - `reflex = off` (no-op on AMD; XeLL ignores it)
-4. In `launcher-config.json` (or launcher UI), set:
-   - `streamBudget`: `2560`
-   - `keptMipsMb`: `128`
-   - `console`: `"series-s"`
-   - `rt`: `"hardware"`
-5. Launch via `launch-vodka-phase2.cmd` (calls `launch-vodka-phase2.ps1` using `ProcessStartInfo` so tuning env vars propagate cleanly to `vodka.exe`). Verify `AliasPool` size in `%APPDATA%\app.skuza.vodka\logs\launcher.log`.
-6. Auto-updates are disabled in the patched `vodka-launcher.exe` so nothing overwrites your patched `vodka.exe`.
-
-> **System tip:** Enabling Resizable BAR / Smart Access Memory (SAM) in BIOS + Adrenalin and closing hardware-accelerated background apps (saving up to ~1.1 GiB VRAM) further reduces WDDM paging risk on 8 GB GPUs.
+### Launcher Update Lock
+- Built-in auto-updates remain **disabled** (`UPDATES = false`, `update_mode: "manual"`) so upstream releases cannot overwrite this custom RDNA 2 build.
 
 ---
 
-## Safety: Do NOT Blindly Flip These Flags on RDNA 2
+## Install (No `.cmd` Needed)
 
-Verified directly against `vodka-src` v0.9.2 comments:
+1. Back up your existing `vodka.exe` and `vodka-launcher.exe`.
+2. Extract **`vodka.exe`** and **`vodka-launcher.exe`** from the release ZIP into your VODKA folder, overwriting both.
+3. Optional recommended `settings.ini` values: [`scripts/rdna2/settings.ini.recommended`](scripts/rdna2/settings.ini.recommended) (`FSR 4.1.2 Ultra Quality`, `RCAS 0.3`, `texture_sharpness = soft`, `XeSS FG 2x`, default `lod_scale`, `rt_local_shadows = low`, `directional_shadow_quality = medium`, `shadow_soft_shadows = medium`, `heat_haze = off`, `reflex = off`).
+4. Launch normally via **`vodka-launcher.exe`** (or your desktop shortcut) and click **Play**.
+   - *First launch with `rdna2-exclusions` rebuilds affected shaders once into its own warm manifest.*
 
-| Env Var | Risk | Reason in Source |
-|---|---|---|
-| `LARP_RT_FULL_TLAS=0` | **HIGH (GPU hang)** | `vendor.rs:292-296`, `rt.rs:5161-5165` (#3699): TLAS refit on Radeon can hang even with a matching source. |
-| `LARP_RT_MAX_BATCH=0` | **HIGH (GPU hang)** | `vendor.rs:311-314` (#4910): RDNA 2 hangs on long runs of independent RT builds (default batch cap `4`). |
-| `LARP_RT_ORDER_POSITION_COPIES=0` | **HIGH (GPU hang/race)** | `vendor.rs:305-310`, `rt.rs:6628-6632` (#4910): RDNA 2 position-copy race/hang guard. |
-| `LARP_RT_COMPACT_PREBUILT=1` | **HIGH (device loss)** | `vendor.rs:297-303` (#4149, #4322): device loss on RX 9000 & RTX 50; untested on RDNA 2. |
-| `LARP_RT_STAGE_POST_BUILD=0` | **MED-HIGH (GPU hang)** | `vendor.rs:315-319`, `CHANGELOG.md:148`: RDNA 2 hangs still under investigation. |
-| `LARP_AMD_FAST_FP=1` | **Corruption (NaN/Inf)** | `larp-shader/src/emit/mod.rs:320-334`: fast math spreads NaN/Inf through indirect lighting on Radeon. |
-| `LARP_COHERENT_VIEWS=0` | **Corruption (WGP cache)** | `lower.rs:3242-3247` (#1119): dual-CU WGP L1 incoherence across compute barriers. |
-| `LARP_BVH_FENCES=0` | **Corruption / hang** | `lower.rs:3249-3253,9428-9430`: drops device memory fence before atomics in spilled shaders. |
-| `LARP_PLAIN_INTS=0` | **Crash (`amdxc64`)** | `lower.rs:3234-3240`: `amdxc64` crashes compiling RT resolve shaders. |
+### SHA-256 Checksums (`v0.9.2-rdna2.3`)
+- `vodka.exe`: `C48B317576DD7D652931AAF5E5AE572A74B5490995D2924131569E76E52DD3B2` (`41,420,800` B)
+- `vodka-launcher.exe`: `5B04D1D64EA239789CBDBD228CF878B3ECB9DFDBEC0598292EB3FC1F33009316` (`21,753,344` B)
 
-Also note: `LARP_STREAM_BUDGET` does **not** exist in v0.9.2. Use launcher `streamBudget` (CLI `--stream-budget`).
+*(Verify you do NOT run stock upstream auto-updaters over this build. No game files, saves, caches, mods, or proprietary SDK DLLs are included in this repo or release ZIP.)*
 
 ---
 
-## Test Hardware & Methodology
+## Roadmap (Next Waves from Community Forks)
+- **Wave A — Shader-guard A/B on RX 6600:** `LARP_AMD_FAST_FP=1` (or `LARP_HOST_FLOAT=0x19` NaN/Inf-safe port from `vodka-rdna`), `LARP_PLAIN_INTS=0`, `LARP_BVH_FENCES=0`, `LARP_COHERENT_VIEWS=0`, `LARP_RT_FAST_TRACE=all`, `VODKA_SCOPED_BARRIERS=1`.
+- **Wave B — Dark/shadow noise & RDNA 2 shaders:** `vodka-continued` `e4df26cc`/`fce3f097` (RT lamp-shadow dark tiles & fine grid), `WiWa-RDNA` `52b31a12` (scalarized GI compute HLSL + 4 KiB direct-feed stripes) & `532a4b8e` (demote retired alias heaps), `vodka-rdna` `PR #1` (`LARP_RDNA_OPT`/`LARP_SMH_OPT`), `LARP_LOOP_TAILS`, `LARP_DEFER_FSR`, `LARP_RT_SPAN_CACHE`, `LARP_SMART_TRIM`/`LARP_VIEW_RESIDENCY`.
+- **Wave C — CPU & 6-core streaming (Ryzen 5 5600):** `Coroq` `96272a95` (FIFO urgent DirectStorage ordering on ≤6 cores), `clancy-larp` `032c9cd1` (event-driven queue wake), `recompdev/tequila` `a58164b5` (headroom-scaled texture upgrades) & `f8be5fa3` (`LARP_EXPOSURE_UAV_BARRIER`).
 
-- **CPU:** AMD Ryzen 5 5600 (6C/12T)
-- **GPU:** AMD Radeon RX 6600 8 GB (`0x1002:0x73ff`, `rdna2`), Adrenalin `26.12.1` (`32.0.21045.35002`), ReBAR OFF (`BAR0 = 256 MiB`), HAGS ON (`HwSchMode = 2`)
-- **RAM:** 32 GB DDR4 @ 3200 MT/s (3 mixed DIMMs: 8+8+16 GB)
-- **OS:** Windows 11 Pro 26H1 (Build `28000.3782`)
-- **Display & Settings:** 1920x1080, Xbox Series S profile, FSR Quality (`1280x720 -> 1920x1080`), XeSS FG 2x, `draw_scale = 50%`, `crowd/traffic = 40%`, `texture_detail = 1 level down`, `mods/` 1.04 GiB (Real Brands VI)
-- **Logs:** Parsed directly from `%APPDATA%\app.skuza.vodka\logs\launcher.log`, `launcher.log.1`, and `vram-observed.json`. Controlled windows filter `draws = 6,000..7,500`. Note: `HITCH_PRESENT` wraps XeSS FG's proxy `swap_chain.Present()`, so native frame drops under VRAM spill surface primarily in `present_ms`.
-
----
-
-## Build From Source
-
-Prerequisites: Visual Studio Build Tools (MSVC 14.x), Windows 10/11 SDK (with `dxc.exe`), Rustup (`1.98.1` pinned by `rust-toolchain.toml`), Node.js + `pnpm` (for launcher only).
-
-### Build `vodka.exe`
+## Build from Source
 ```powershell
-$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+$env:VODKA_BUILD_ID = "v0.9.2-rdna2.3"
 $env:CARGO_PROFILE_RELEASE_LTO = "thin"
-$env:VODKA_BUILD_ID = "330ec3044bb2-rdna21-20261226000000"
-cargo build --release --locked -p larp --bin vodka --target x86_64-pc-windows-msvc
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 ```
-Output: `target\x86_64-pc-windows-msvc\release\vodka.exe`
-
-### Run Targeted Unit Tests
-```powershell
-cargo test --locked -p larp-gpu --lib -- rt:: heaps:: memory:: staging:: ownedslab:: cardmem::
-cargo test --locked -p larp --bin vodka mips::row_tests
-```
-
-### Build `vodka-launcher.exe`
-```powershell
-cd launcher
-pnpm.cmd install --frozen-lockfile
-pnpm.cmd build
-cargo build --release --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
-```
-Output: `launcher\src-tauri\target\x86_64-pc-windows-msvc\release\vodka-launcher.exe`
-
----
-
-## License & Credits
-
-Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
-
-- Base engine & launcher: VODKA v0.9.2 (`330ec3044bb28214297d22537148ecd81efd78fd`), upstream lineage from `larp` and community contributors listed in upstream credits/licenses.
-- Modifications in this fork (`5279db0`, `154306e`, and launcher `update_mode = "manual"` patch) focus on memory/VRAM leak fixes, RDNA 2 8 GB retention controls, diagnostic counters, and disabling automatic update overwrites.
+Output: `target\x86_64-pc-windows-msvc\release\vodka.exe` and `launcher\src-tauri\target\x86_64-pc-windows-msvc\release\larp-launcher.exe` (rename to `vodka-launcher.exe`).
