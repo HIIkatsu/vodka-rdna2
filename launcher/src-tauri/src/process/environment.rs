@@ -235,6 +235,9 @@ const RDNA2_DEFAULTS: &[(&str, &str)] = &[
     ("LARP_RESIDENCY_IDLE_LOW", "1"),
     ("LARP_ARENA_KEEP", "512"),
     ("LARP_KILLS_GO_ON", "rdna2-exclusions"),
+    ("LARP_COHERENT_VIEWS", "0"),
+    ("LARP_BVH_FENCES", "0"),
+    ("LARP_SHADER_OPT", "32767"),
 ];
 
 fn rdna2_defaults(child: &mut Command, inherited: impl Fn(&str) -> bool) {
@@ -757,5 +760,8 @@ mod rdna2_defaults_tests {
         assert_eq!(envs[OsStr::new("LARP_COPY_SLAB_BUDGET")], Some(OsStr::new("1")));
         assert_eq!(envs[OsStr::new("LARP_RESIDENCY_IDLE_LOW")], Some(OsStr::new("1")));
         assert_eq!(envs[OsStr::new("LARP_KILLS_GO_ON")], Some(OsStr::new("rdna2-exclusions")));
+        assert_eq!(envs[OsStr::new("LARP_COHERENT_VIEWS")], Some(OsStr::new("0")));
+        assert_eq!(envs[OsStr::new("LARP_BVH_FENCES")], Some(OsStr::new("0")));
+        assert_eq!(envs[OsStr::new("LARP_SHADER_OPT")], Some(OsStr::new("32767")));
     }
 }
