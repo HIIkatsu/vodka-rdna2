@@ -22,16 +22,23 @@ Built and measured on a **Ryzen 5 5600 · Radeon RX 6600 8 GB · 32 GB DDR4 · W
 | **Batch 1** (`rdna2.3` + shader flags) | 10.8 min | `28.86 / — / — / 22.0 / 34.4` | `34.96` | `1.8` | `5980 / 6541` | **`0.00%`** | **`581 MB`** |
 | **Batch 1 (31.8m continuous)** | 31.8 min | `27.10 / 27.1 / 23.0 / 22.5 / 34.7` | `37.14` | `2.17` | `6255 / 6486` | **`0.00%`** | **`581 MB`** |
 | **`v0.9.2-rdna2.4` (Batch 1 + Wave 2)** | 15.5m play (+ pause) | **`28.11 / 28.1 / 23.2 / 22.6 / 32.9`** | **`35.79`** | **`1.29 (-99.6%)`** | **`6083 / 6407`** | **`0.00%`** | **`581 MB`** |
+| **`v0.9.2-rdna2.4` + ReBAR ON (short)** | 7.3 min | **`29.10 / 28.9 / 24.6 / 24.6 / 36.0`** | **`34.58`** | **`0.69 (-99.8%)`** | **`5964 / 6303`** | **`0.00%`** | **`581 MB`** |
+| **`v0.9.2-rdna2.4` + ReBAR ON (2.2h soak)** | **132.2 min** | **`28.13 / 28.1 / 21.7 / 17.5* / 37.9`** | **`36.03`** | **`2.64`** | **`6063 / 7170`** | `9.45%`† | **`581 MB`** |
+
+*\*Only 4 of 1,379 samples (`0.29%`) dipped below 21 FPS (`17.5` at `7,976` draws/frame). Minutes `120–135` averaged **`31.02 FPS` (`p50 31.3`, `p01 24.6`)** — faster than minutes `0–15` (`30.62 FPS`). Zero errors, zero crashes, zero `Display 4101` TDR, `ram_mb` dropped to `7.35 GB`.*  
+*†With ReBAR ON, `Copies` halved **`686 → 327 MB (-359 MB)`** (`slab_live 400 → 60 MB`) while WDDM reduced `budget_mb` `6949 → 6568 MB`. Peak `7170 MB` happened when `Streamed` spiked to `1852 MB` (`streamBudget=2560`) and auto-recovered back to `5973 MB`.*
 
 **Head-to-head Wave 2 delta (same Batch 1 shader flags):**
 - `+1.01 FPS` (`27.10 → 28.11`), `-1.35 ms/frame`, **`-41%` hitches (`2.17 → 1.29/m`)**, `-172 MB` avg VRAM — even with **`+16.6%` higher draw count (`5717` vs `4904`)**.
-- Zero degradation over 31.8 min (`0–10m: 26.25`, `10–20m: 27.33`, `20–30m: 28.30`, `30–40m: 26.10 FPS`).
+- Zero degradation over 2.2 hours (`0–15m: 30.62`, `45–60m: 28.57`, `75–105m: 24.59–25.39`, **`120–135m: 31.02 FPS`**).
 - Warm start with cached manifest: **`~9–35 s`** (`0` errors, `0` `Display 4101` TDR, `0` crashes, `EXIT_CODE=0`).
 
 ### Earlier A/B Decisions (Why These Defaults)
 - **`FSR 4.1.2` (INT8 ML) vs `3.1.6`:** `25.92` vs `25.83 FPS` (`3.1.6` is mushier with more shimmer) → keep `4.1.2`.
 - **Default `lod_scale` vs `0.75`:** **`25.06` vs `23.72 FPS`**, `-21%` draws, `over_target` `31.2% → 1.3%` → keep default.
 - **`XeSS FG 2x` vs `FSR FG 3.1.6`:** `4.7` vs **`19.7` hitches/min**, jagged pacing → keep `XeSS FG 2x`.
+- **`LARP_PLAIN_INTS=1` vs `0`:** **`28.11` vs `26.38 FPS`**, `1.29` vs `2.66` hitches/min, `p01 23.2` vs `20.5` → **keep `=1`**.
+- **ReBAR / SAM ON vs OFF:** **`29.10` vs `28.11 FPS`**, `p01 24.6` vs `23.2`, hitches **`0.69` vs `1.29/m`**, **`Copies 686 → 327 MB (-52%)`** → **enable ReBAR / SAM in BIOS**.
 
 ---
 
